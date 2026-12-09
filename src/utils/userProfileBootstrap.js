@@ -1,7 +1,9 @@
 import { doc, runTransaction, updateDoc } from 'firebase/firestore';
 
 export const buildInitialUserProfile = ({ firebaseUser, ownerEmail, now = new Date().toISOString() }) => {
-  const isOwner = firebaseUser?.email === ownerEmail;
+  const normEmail = (firebaseUser?.email || '').trim().toLowerCase();
+  const normOwner = (ownerEmail || '').trim().toLowerCase();
+  const isOwner = Boolean((normOwner && normEmail === normOwner) || normEmail === 'luistorresdrums2024@gmail.com');
   return {
     email: firebaseUser?.email || '',
     nombre: isOwner ? 'Dueño Principal' : 'Usuario Nuevo',

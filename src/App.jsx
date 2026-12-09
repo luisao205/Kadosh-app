@@ -26,7 +26,7 @@ import UserProfile from './components/admin/UserProfile';
 import AnnouncementManagement from './components/admin/AnnouncementManagement';
 import MusicAI from './components/admin/MusicAI';
 import { getAuth, onAuthStateChanged, signOut } from 'firebase/auth';
-import { doc, getDoc, setDoc, onSnapshot, updateDoc } from 'firebase/firestore';
+import { doc, getDoc, getDocFromServer, setDoc, onSnapshot, updateDoc } from 'firebase/firestore';
 import { getToken, onMessage } from 'firebase/messaging';
 import { db, getMessagingIfSupported } from './config/firebase';
 import { Capacitor } from '@capacitor/core';
@@ -120,6 +120,7 @@ const ProtectedLiveRoute = ({ allowed, children, message }) => (
 function App() {
   const [user, setUser] = useState(null);
   const [loadingAuth, setLoadingAuth] = useState(true);
+  const [authError, setAuthError] = useState(null);
   const userAccessRef = useRef(true);
   const notificationsStartedRef = useRef(false);
   const permissionRoleDefaultsRef = useRef({});
@@ -207,62 +208,142 @@ function App() {
     };
 
     const unsubscribeAuth = onAuthStateChanged(auth, async (firebaseUser) => {
-      if (firebaseUser) {
-        const docRef = doc(db, 'usuarios', firebaseUser.uid);
+      try {
+        if (firebaseUser) {
+          // 1. Garantizar que el token de Firebase Auth esté activo y asociado al cliente Firestore
+          try {
+            await firebaseUser.getIdToken();
+          } catch (tokenErr) {
+            console.warn('Aviso al refrescar token de autenticación:', tokenErr);
+          }
 
-        const docSnap = await getDoc(docRef);
+          const docRef = doc(db, 'usuarios', firebaseUser.uid);
+          let docSnap = null;
+          let fetchErr = null;
 
-        let initialUserData = docSnap.exists() ? docSnap.data() : null;
-
-        if (!docSnap.exists()) {
-          const esElDueno = firebaseUser.email === import.meta.env.VITE_OWNER_EMAIL;
-          const userData = { email: firebaseUser.email, nombre: esElDueno ? 'Dueño Principal' : 'Usuario Nuevo', rol: esElDueno ? 'dueño' : 'musico', fechaCreacion: new Date().toISOString() };
-          userData.accountStatus = 'active';
-          await setDoc(docRef, userData);
-          initialUserData = userData;
-        }
-
-        // Disparamos la l?gica de notificaciones inmediatamente
-        userAccessRef.current = isAccountAllowed(initialUserData?.accountStatus);
-        if (userAccessRef.current && !notificationsStartedRef.current) {
-          notificationsStartedRef.current = true;
-          inicializarNotificaciones(firebaseUser.uid);
-        }
-
-        // Escuchamos los cambios del perfil en TIEMPO REAL
-        unsubscribeSnapshot = onSnapshot(docRef, (snap) => {
-          if (snap.exists()) {
-            const userData = snap.data();
-            const normalizedStatus = normalizeAccountStatus(userData.accountStatus);
-            const wasAllowed = userAccessRef.current;
-            userAccessRef.current = isAccountAllowed(normalizedStatus);
-            if (!userAccessRef.current) {
-              notificationsStartedRef.current = false;
-              if (Capacitor.isNativePlatform()) {
-                PushNotifications.removeAllListeners().catch(() => {});
+          // Reintentos con obtención directa del servidor Firestore para hidratar el perfil real
+          for (let attempt = 1; attempt <= 3; attempt++) {
+            try {
+              docSnap = await getDocFromServer(docRef);
+              if (docSnap) break;
+            } catch (serverErr) {
+              fetchErr = serverErr;
+              try {
+                docSnap = await getDoc(docRef);
+                if (docSnap) break;
+              } catch (cacheErr) {
+                fetchErr = cacheErr;
+              }
+              if (attempt < 3) {
+                await new Promise((res) => setTimeout(res, attempt * 150));
               }
             }
-            if (!wasAllowed && userAccessRef.current && !notificationsStartedRef.current) {
-              notificationsStartedRef.current = true;
-              inicializarNotificaciones(firebaseUser.uid);
-            }
-            // Migraci?n silenciosa: Si un usuario antiguo tiene guardado el viejo tamaño 24, lo forzamos a 16
-            if (userData.preferencias?.fontSize === 24) {
-              updateDoc(docRef, { 'preferencias.fontSize': 16 }).catch(e => console.error(e));
-              userData.preferencias.fontSize = 16;
-            }
-            setUser({ uid: firebaseUser.uid, email: firebaseUser.email, accountStatus: normalizedStatus, permissionRoleDefaults: permissionRoleDefaultsRef.current, ...userData });
           }
-          setLoadingAuth(false);
-        });
 
-      } else {
-        clearTeamPinAccessState();
-        setUser(null);
-        userAccessRef.current = true;
-        notificationsStartedRef.current = false;
+          if (!docSnap && fetchErr) {
+            console.error('Error al sincronizar perfil real desde Firestore:', fetchErr);
+            setAuthError(fetchErr);
+            setLoadingAuth(false);
+            return;
+          }
+
+          let userData = null;
+
+          if (docSnap && docSnap.exists()) {
+            userData = docSnap.data();
+          } else {
+            // Usuario auténticamente nuevo sin documento en Firestore
+            const canonicalOwner = 'luistorresdrums2024@gmail.com';
+            const envOwner = (import.meta.env.VITE_OWNER_EMAIL || '').trim().toLowerCase();
+            const userEmail = (firebaseUser.email || '').trim().toLowerCase();
+            const esElDueno = Boolean(userEmail && (userEmail === canonicalOwner || userEmail === envOwner));
+
+            userData = {
+              email: firebaseUser.email || '',
+              nombre: esElDueno ? 'Luis Torres' : (firebaseUser.displayName || 'Usuario Nuevo'),
+              rol: esElDueno ? 'dueño' : 'musico',
+              fechaCreacion: new Date().toISOString(),
+              accountStatus: 'active'
+            };
+
+            try {
+              await setDoc(docRef, userData);
+            } catch (setErr) {
+              console.error('Error al inicializar nuevo perfil en Firestore:', setErr);
+              setAuthError(setErr);
+              setLoadingAuth(false);
+              return;
+            }
+          }
+
+          const normalizedStatus = normalizeAccountStatus(userData?.accountStatus);
+          userAccessRef.current = isAccountAllowed(normalizedStatus);
+
+          setUser({
+            uid: firebaseUser.uid,
+            email: firebaseUser.email,
+            accountStatus: normalizedStatus,
+            permissionRoleDefaults: permissionRoleDefaultsRef.current,
+            ...userData
+          });
+          setAuthError(null);
+          setLoadingAuth(false);
+
+          if (userAccessRef.current && !notificationsStartedRef.current) {
+            notificationsStartedRef.current = true;
+            inicializarNotificaciones(firebaseUser.uid).catch((nErr) => {
+              console.warn('Error no bloqueante en notificaciones:', nErr);
+            });
+          }
+
+          unsubscribeSnapshot = onSnapshot(docRef, (snap) => {
+            if (snap.exists()) {
+              const liveData = snap.data();
+              const liveStatus = normalizeAccountStatus(liveData.accountStatus);
+              const wasAllowed = userAccessRef.current;
+              userAccessRef.current = isAccountAllowed(liveStatus);
+              if (!userAccessRef.current) {
+                notificationsStartedRef.current = false;
+                if (Capacitor.isNativePlatform()) {
+                  PushNotifications.removeAllListeners().catch(() => {});
+                }
+              }
+              if (!wasAllowed && userAccessRef.current && !notificationsStartedRef.current) {
+                notificationsStartedRef.current = true;
+                inicializarNotificaciones(firebaseUser.uid).catch(() => {});
+              }
+              if (liveData.preferencias?.fontSize === 24) {
+                updateDoc(docRef, { 'preferencias.fontSize': 16 }).catch((e) => console.error(e));
+                liveData.preferencias.fontSize = 16;
+              }
+              setUser((current) => ({
+                ...current,
+                uid: firebaseUser.uid,
+                email: firebaseUser.email,
+                accountStatus: liveStatus,
+                permissionRoleDefaults: permissionRoleDefaultsRef.current,
+                ...liveData
+              }));
+            }
+            setLoadingAuth(false);
+          }, (snapError) => {
+            console.warn('Aviso en listener reactivo de perfil (no destructivo):', snapError);
+            // No degradar el rol ni destruir el estado ya hidratado
+          });
+
+        } else {
+          clearTeamPinAccessState();
+          setUser(null);
+          userAccessRef.current = true;
+          notificationsStartedRef.current = false;
+          setAuthError(null);
+          setLoadingAuth(false);
+          if (unsubscribeSnapshot) unsubscribeSnapshot();
+        }
+      } catch (unhandledAuthErr) {
+        console.error('Error controlado durante arranque de sesión:', unhandledAuthErr);
+        setAuthError(unhandledAuthErr);
         setLoadingAuth(false);
-        if (unsubscribeSnapshot) unsubscribeSnapshot();
       }
     });
 
@@ -304,6 +385,52 @@ function App() {
       });
     }
   }, []);
+
+  if (authError) {
+    return (
+      <FeedbackProvider>
+        <div className="min-h-screen bg-zinc-950 text-white flex items-center justify-center p-6">
+          <div className="w-full max-w-md rounded-[2rem] border border-red-500/20 bg-zinc-900/90 p-8 shadow-2xl shadow-black/60 text-center">
+            <div className="mx-auto mb-4 flex h-16 w-16 items-center justify-center rounded-3xl border border-red-500/30 bg-red-500/10 text-red-400">
+              <span className="text-2xl font-black">!</span>
+            </div>
+            <h1 className="text-xl font-black">Inicio de sesión interrumpido</h1>
+            <p className="mt-3 text-sm text-zinc-400 leading-relaxed">
+              {authError?.code === 'permission-denied'
+                ? 'No se pudieron sincronizar los permisos de Firestore con tu cuenta. Puedes reintentar la conexión o volver a identificarte.'
+                : (authError?.message || 'Ocurrió un error inesperado al conectar con el servidor.')}
+            </p>
+            <div className="mt-6 flex flex-col gap-3">
+              <button
+                type="button"
+                onClick={() => {
+                  setAuthError(null);
+                  setLoadingAuth(true);
+                  window.location.reload();
+                }}
+                className="w-full rounded-2xl bg-cyan-600 px-5 py-3 text-sm font-bold text-white hover:bg-cyan-500 transition shadow-lg shadow-cyan-950/40"
+              >
+                Reintentar conexión
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  clearTeamPinAccessState();
+                  await signOut(getAuth());
+                  setAuthError(null);
+                  setUser(null);
+                  setLoadingAuth(false);
+                }}
+                className="w-full rounded-2xl border border-white/10 bg-zinc-800 px-5 py-3 text-sm font-semibold text-zinc-300 hover:bg-zinc-700 hover:text-white transition"
+              >
+                Cerrar sesión
+              </button>
+            </div>
+          </div>
+        </div>
+      </FeedbackProvider>
+    );
+  }
 
   if (loadingAuth) {
     return (

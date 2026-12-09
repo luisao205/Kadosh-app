@@ -4,7 +4,9 @@ const { FieldValue } = require("firebase-admin/firestore");
 const { randomUUID } = require("crypto");
 const {
   canEditChordsOnly,
-  canEditLyricsOnly
+  canEditLyricsOnly,
+  canEditStructureOnly,
+  classifySongContentChange
 } = require("./songContent");
 const { validateQuickMessagePayload } = require("./quickMessagePayload");
 const {
@@ -67,7 +69,7 @@ const SONG_MEDIA_FIELDS = new Set([
 const PERMISSION_CATALOG = new Set([
   "dashboard.view", "events.view", "events.create", "events.edit", "events.delete",
   "setlists.view", "setlists.addSong", "setlists.removeSong", "setlists.reorder", "setlists.control", "setlists.manage",
-  "songs.view", "songs.create", "songs.editLyrics", "songs.editChords", "songs.editMetadata", "songs.manageMedia", "songs.archive", "songs.delete",
+  "songs.view", "songs.create", "songs.editLyrics", "songs.editChords", "songs.editStructure", "songs.editMetadata", "songs.manageMedia", "songs.archive", "songs.delete",
   "rehearsal.access", "rehearsal.control", "bible.view", "bible.project", "bible.quickProjection",
   "sermons.view", "sermons.create", "sermons.edit", "sermons.createPoint", "sermons.createBiblePassage", "sermons.delete", "sermons.project",
   "multimedia.libraryView", "multimedia.upload", "multimedia.edit", "multimedia.delete", "multimedia.centralAccess", "multimedia.controlOutputs", "multimedia.project",
@@ -78,8 +80,8 @@ const PERMISSION_CATALOG = new Set([
 ]);
 const MANAGEABLE_ROLE_KEYS = new Set(["admin", "multimedia", "musico", "cantante", "pastor", "predicador"]);
 const LEGACY_ROLE_PERMISSIONS = Object.freeze({
-  admin: new Set(["songs.editLyrics", "songs.editChords", "songs.editMetadata", "songs.manageMedia", "songs.archive", "setlists.addSong", "setlists.removeSong", "setlists.reorder", "setlists.manage"]),
-  multimedia: new Set(["songs.editLyrics", "songs.editChords", "songs.editMetadata", "songs.manageMedia", "songs.archive", "setlists.addSong", "setlists.removeSong", "setlists.reorder", "setlists.manage"])
+  admin: new Set(["songs.editLyrics", "songs.editChords", "songs.editStructure", "songs.editMetadata", "songs.manageMedia", "songs.archive", "setlists.addSong", "setlists.removeSong", "setlists.reorder", "setlists.manage"]),
+  multimedia: new Set(["songs.editLyrics", "songs.editChords", "songs.editStructure", "songs.editMetadata", "songs.manageMedia", "songs.archive", "setlists.addSong", "setlists.removeSong", "setlists.reorder", "setlists.manage"])
 });
 
 const normalizeRoleKey = (role) => String(role || "")
@@ -163,6 +165,10 @@ const hasPermission = (user = {}, roleDefaults = {}, permission) => {
   const overrides = isPlainObject(user.permissionOverrides) ? user.permissionOverrides : {};
   const defaults = isPlainObject(roleDefaults?.[role]) ? roleDefaults[role] : null;
   if (typeof overrides[permission] === "boolean") return overrides[permission];
+  const [group, action] = String(permission).split(".");
+  if (group && action && isPlainObject(overrides[group]) && typeof overrides[group][action] === "boolean") {
+    return overrides[group][action];
+  }
   if (defaults && typeof defaults[permission] === "boolean") return defaults[permission];
   return LEGACY_ROLE_PERMISSIONS[role]?.has(permission) === true;
 };
@@ -190,8 +196,15 @@ const requirePermission = async (uid, permission) => {
   return actor;
 };
 
-const assertSongPayload = (data, expectedKeys) => {
-  assertExactPayload(data, expectedKeys);
+const assertSongPayload = (data, expectedKeys, optionalKeys = []) => {
+  if (!isPlainObject(data)) {
+    throw new functions.https.HttpsError("invalid-argument", "Payload inválido.");
+  }
+  const keys = Object.keys(data);
+  const allowed = new Set([...expectedKeys, ...optionalKeys]);
+  if (expectedKeys.some((key) => !keys.includes(key)) || keys.some((key) => !allowed.has(key))) {
+    throw new functions.https.HttpsError("invalid-argument", "Payload inválido.");
+  }
   const songId = assertNonEmptyString(data.songId, "songId");
   if (songId.length > 256) {
     throw new functions.https.HttpsError("invalid-argument", "songId invalido.");
@@ -525,8 +538,11 @@ exports.updateRolePermissionDefaults = functions.https.onCall(async (data, conte
 
 exports.updateSongChords = functions.https.onCall(async (data, context) => {
   if (!context.auth?.uid) throw new functions.https.HttpsError("unauthenticated", "Debes iniciar sesion.");
-  const songId = assertSongPayload(data, ["songId", "letraRaw"]);
+  const songId = assertSongPayload(data, ["songId", "letraRaw"], ["baseLetraRaw"]);
   const letraRaw = assertSongText(data.letraRaw);
+  if (data.baseLetraRaw !== undefined && typeof data.baseLetraRaw !== "string" && data.baseLetraRaw !== null) {
+    throw new functions.https.HttpsError("invalid-argument", "baseLetraRaw invalido.");
+  }
   const db = admin.firestore();
   const ref = db.collection("canciones").doc(songId);
   await db.runTransaction(async (transaction) => {
@@ -534,7 +550,14 @@ exports.updateSongChords = functions.https.onCall(async (data, context) => {
     if (!hasPermission(actor.user, actor.roleDefaults, "songs.editChords")) throw new functions.https.HttpsError("permission-denied", "No tienes permiso para esta operacion.");
     if (!songSnap.exists) throw new functions.https.HttpsError("not-found", "La cancion no existe.");
     assertLegacySongFormattingCompatible(songSnap, letraRaw);
-    if (!canEditChordsOnly(songSnap.get("letraRaw") || "", letraRaw)) throw new functions.https.HttpsError("permission-denied", "La edicion de acordes no puede cambiar letra o estructura.");
+    const previous = songSnap.get("letraRaw") || "";
+    if (typeof data.baseLetraRaw === "string" && data.baseLetraRaw !== previous) {
+      throw new functions.https.HttpsError(
+        "failed-precondition",
+        "La canción ha sido modificada por otro usuario mientras editabas. Recarga para sincronizar los cambios antes de guardar."
+      );
+    }
+    if (!canEditChordsOnly(previous, letraRaw)) throw new functions.https.HttpsError("permission-denied", "La edicion de acordes no puede cambiar letra o estructura.");
     transaction.update(ref, { letraRaw, fechaActualizacion: new Date().toISOString() });
     transaction.set(ref.collection("permissionAudit").doc(), songAuditData(actor, "songs.editChords", ["letraRaw"]));
   });
@@ -543,17 +566,54 @@ exports.updateSongChords = functions.https.onCall(async (data, context) => {
 
 exports.updateSongLyrics = functions.https.onCall(async (data, context) => {
   if (!context.auth?.uid) throw new functions.https.HttpsError("unauthenticated", "Debes iniciar sesion.");
-  const songId = assertSongPayload(data, ["songId", "letraRaw"]);
+  const songId = assertSongPayload(data, ["songId", "letraRaw"], ["baseLetraRaw"]);
   const letraRaw = assertSongText(data.letraRaw);
+  if (data.baseLetraRaw !== undefined && typeof data.baseLetraRaw !== "string" && data.baseLetraRaw !== null) {
+    throw new functions.https.HttpsError("invalid-argument", "baseLetraRaw invalido.");
+  }
   const db = admin.firestore(); const ref = db.collection("canciones").doc(songId);
   await db.runTransaction(async (transaction) => {
     const [actor, songSnap] = await Promise.all([readActorInTransaction(transaction, context.auth.uid), transaction.get(ref)]);
     if (!hasPermission(actor.user, actor.roleDefaults, "songs.editLyrics")) throw new functions.https.HttpsError("permission-denied", "No tienes permiso para esta operacion.");
     if (!songSnap.exists) throw new functions.https.HttpsError("not-found", "La cancion no existe.");
     assertLegacySongFormattingCompatible(songSnap, letraRaw);
-    if (!canEditLyricsOnly(songSnap.get("letraRaw") || "", letraRaw)) throw new functions.https.HttpsError("permission-denied", "La edicion de letra no puede cambiar acordes o estructura.");
+    const previous = songSnap.get("letraRaw") || "";
+    if (typeof data.baseLetraRaw === "string" && data.baseLetraRaw !== previous) {
+      throw new functions.https.HttpsError(
+        "failed-precondition",
+        "La canción ha sido modificada por otro usuario mientras editabas. Recarga para sincronizar los cambios antes de guardar."
+      );
+    }
+    if (!canEditLyricsOnly(previous, letraRaw)) throw new functions.https.HttpsError("permission-denied", "La edicion de letra no puede cambiar acordes o estructura.");
     transaction.update(ref, { letraRaw, fechaActualizacion: new Date().toISOString() });
     transaction.set(ref.collection("permissionAudit").doc(), songAuditData(actor, "songs.editLyrics", ["letraRaw"]));
+  });
+  return { ok: true };
+});
+
+exports.updateSongStructure = functions.https.onCall(async (data, context) => {
+  if (!context.auth?.uid) throw new functions.https.HttpsError("unauthenticated", "Debes iniciar sesion.");
+  const songId = assertSongPayload(data, ["songId", "letraRaw"], ["baseLetraRaw"]);
+  const letraRaw = assertSongText(data.letraRaw);
+  if (data.baseLetraRaw !== undefined && typeof data.baseLetraRaw !== "string" && data.baseLetraRaw !== null) {
+    throw new functions.https.HttpsError("invalid-argument", "baseLetraRaw invalido.");
+  }
+  const db = admin.firestore(); const ref = db.collection("canciones").doc(songId);
+  await db.runTransaction(async (transaction) => {
+    const [actor, songSnap] = await Promise.all([readActorInTransaction(transaction, context.auth.uid), transaction.get(ref)]);
+    if (!hasPermission(actor.user, actor.roleDefaults, "songs.editStructure")) throw new functions.https.HttpsError("permission-denied", "No tienes permiso para esta operacion.");
+    if (!songSnap.exists) throw new functions.https.HttpsError("not-found", "La cancion no existe.");
+    assertLegacySongFormattingCompatible(songSnap, letraRaw);
+    const previous = songSnap.get("letraRaw") || "";
+    if (typeof data.baseLetraRaw === "string" && data.baseLetraRaw !== previous) {
+      throw new functions.https.HttpsError(
+        "failed-precondition",
+        "La canción ha sido modificada por otro usuario mientras editabas. Recarga para sincronizar los cambios antes de guardar."
+      );
+    }
+    if (!canEditStructureOnly(previous, letraRaw)) throw new functions.https.HttpsError("permission-denied", "La edicion de estructura no puede cambiar letra o acordes.");
+    transaction.update(ref, { letraRaw, fechaActualizacion: new Date().toISOString() });
+    transaction.set(ref.collection("permissionAudit").doc(), songAuditData(actor, "songs.editStructure", ["letraRaw"]));
   });
   return { ok: true };
 });
@@ -688,27 +748,39 @@ exports.updateQuickMessageHistory = functions.https.onCall(async (data, context)
 // the client never decides which protected part of ChordPro changed.
 exports.updateSongContent = functions.https.onCall(async (data, context) => {
   if (!context.auth?.uid) throw new functions.https.HttpsError("unauthenticated", "Debes iniciar sesion.");
-  const songId = assertSongPayload(data, ["songId", "letraRaw"]);
+  const songId = assertSongPayload(data, ["songId", "letraRaw"], ["baseLetraRaw"]);
   const letraRaw = assertSongText(data.letraRaw);
+  if (data.baseLetraRaw !== undefined && typeof data.baseLetraRaw !== "string" && data.baseLetraRaw !== null) {
+    throw new functions.https.HttpsError("invalid-argument", "baseLetraRaw invalido.");
+  }
   const db = admin.firestore(); const ref = db.collection("canciones").doc(songId);
   return db.runTransaction(async (transaction) => {
     const [actor, songSnap] = await Promise.all([readActorInTransaction(transaction, context.auth.uid), transaction.get(ref)]);
     if (!songSnap.exists) throw new functions.https.HttpsError("not-found", "La cancion no existe.");
     assertLegacySongFormattingCompatible(songSnap, letraRaw);
     const previous = songSnap.get("letraRaw") || "";
-    const chordsOnly = canEditChordsOnly(previous, letraRaw);
-    const lyricsOnly = canEditLyricsOnly(previous, letraRaw);
-    const permissions = chordsOnly && !lyricsOnly
-      ? ["songs.editChords"]
-      : (lyricsOnly && !chordsOnly
-        ? ["songs.editLyrics"]
-        : ["songs.editLyrics", "songs.editChords"]);
-    if (!permissions.every((permission) => hasPermission(actor.user, actor.roleDefaults, permission))) {
-      throw new functions.https.HttpsError("permission-denied", "No tienes todos los permisos requeridos para cambiar letra y acordes.");
+    if (typeof data.baseLetraRaw === "string" && data.baseLetraRaw !== previous) {
+      throw new functions.https.HttpsError(
+        "failed-precondition",
+        "La canción ha sido modificada por otro usuario mientras editabas. Recarga para sincronizar los cambios antes de guardar."
+      );
     }
+    const classification = classifySongContentChange(previous, letraRaw);
+    const permissions = classification.requiredPermissions;
+    if (permissions.length === 0) {
+      const hasAnySongPermission = hasPermission(actor.user, actor.roleDefaults, "songs.editLyrics")
+        || hasPermission(actor.user, actor.roleDefaults, "songs.editChords")
+        || hasPermission(actor.user, actor.roleDefaults, "songs.editStructure");
+      if (!hasAnySongPermission) {
+        throw new functions.https.HttpsError("permission-denied", "No tienes permiso para editar canciones.");
+      }
+    } else if (!permissions.every((permission) => hasPermission(actor.user, actor.roleDefaults, permission))) {
+      throw new functions.https.HttpsError("permission-denied", "No tienes todos los permisos requeridos para esta modificación de la canción.");
+    }
+    const auditOperation = permissions.length > 0 ? permissions.join("+") : "none";
     transaction.update(ref, { letraRaw, fechaActualizacion: new Date().toISOString() });
-    transaction.set(ref.collection("permissionAudit").doc(), songAuditData(actor, permissions.join("+"), ["letraRaw"]));
-    return { ok: true, operation: permissions.join("+") };
+    transaction.set(ref.collection("permissionAudit").doc(), songAuditData(actor, auditOperation, ["letraRaw"]));
+    return { ok: true, operation: auditOperation };
   });
 });
 

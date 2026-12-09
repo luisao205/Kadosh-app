@@ -1,10 +1,9 @@
-﻿import React, { useState, useEffect, useMemo, useRef } from 'react';
+﻿import { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { useParams, useNavigate, useLocation } from 'react-router-dom';
-import { useCallback } from 'react';
 import { doc, getDoc, updateDoc, collection, onSnapshot, addDoc } from 'firebase/firestore';
 import { getStorage, ref, uploadBytes, getDownloadURL } from 'firebase/storage';
 import { db } from '../../config/firebase';
-import { Save, ArrowLeft, Edit3, AlertCircle, X, Scissors, Wand2, Sparkles } from 'lucide-react';
+import { Save, ArrowLeft, Edit3, AlertCircle, X, Scissors, Wand2, Sparkles, Lock } from 'lucide-react';
 import { detectarTonoDesdeAcordes } from '../../utils/musicCore';
 import { uploadToCloudinary } from '../../utils/cloudinaryUpload';
 import { getSectionKey, isSongSectionTitle, parsearCancion } from '../../utils/songParser';
@@ -12,17 +11,19 @@ import { MEDIA_LIBRARY_COLLECTION, MEDIA_PROVIDERS, createMediaReference, detect
 import { calculateMediaUsageFields, createOrReuseMediaLibraryResource } from '../../utils/mediaLibraryFirestoreSync';
 import { getSongQualityBadges } from '../../utils/songQuality';
 import { parseSingerTones } from '../../utils/songAssignments';
-import SectionMediaManager from './SectionMediaManager';
 import SongMetadataForm from './SongMetadataForm';
 import SongResourcesPanel from './SongResourcesPanel';
-import ProjectionStylePanel from './ProjectionStylePanel';
 import LyricFormattingDraftEditor from './LyricFormattingDraftEditor';
+import SingerToneModal from './SingerToneModal';
+import KadoshStudio from './studio/KadoshStudio';
 import { useFeedback } from '../ui/FeedbackProvider';
 import { updateSongContent, updateSongMetadata } from '../../utils/songFunctions';
 import { normalizeProjectionStyle } from '../../utils/projectionStyle';
 import { classifyLyricFormattingSidecar, computeFormattingHash, computeLyricsHash, stableSerializeFormatting, validateV21SavePayloadSize } from '../../utils/lyricFormattingPersistence';
 import { createV21RequestId, describeV21CallableError, saveLyricFormattingV21, saveLyricsAndFormattingV21, useV21Capability } from '../../utils/v21CallableClient';
 import { canAccessMusicAI } from '../../utils/rolePermissions';
+import { hasPermission, isOwnerUser, PERMISSIONS } from '../../utils/permissions';
+import { isLegacyContractError, saveSongOwnerLegacyFallback } from '../../utils/ownerTransactionalSave';
 
 const ETIQUETAS_DISPONIBLES = ['Júbilo', 'Adoración', 'Acústico', 'Navidad', 'Ministración', 'Especial'];
 const INSTRUMENTOS_RECURSOS = ['General', 'Voz Principal', 'Coros', 'Batería', 'Piano', 'Bajo', 'Guitarra Acústica', 'Guitarra Eléctrica', 'Percusión'];
@@ -144,6 +145,7 @@ const EditSong = ({ user }) => {
   const [stemsNuevosCount, setStemsNuevosCount] = useState(0);
   const [customStemName, setCustomStemName] = useState(''); // Nuevo estado para nombre personalizado
   const [cantantesDisponibles, setCantantesDisponibles] = useState([]);
+  const [teamMembers, setTeamMembers] = useState([]);
   const [tonosCantantes, setTonosCantantes] = useState({});
   const [letraRaw, setLetraRaw] = useState('');
   const [audioUrl, setAudioUrl] = useState('');
@@ -165,6 +167,7 @@ const EditSong = ({ user }) => {
   const [showSingerModal, setShowSingerModal] = useState(false);
   const [showUnsavedModal, setShowUnsavedModal] = useState(false);
   const [isSavingAndExiting, setIsSavingAndExiting] = useState(false);
+  const [editorMode, setEditorMode] = useState('studio'); // 'studio' | 'classic'
 
 
   const audioRef = useRef(null);
@@ -252,9 +255,10 @@ const EditSong = ({ user }) => {
   // Cargar cantantes desde el equipo
   useEffect(() => {
     const unsub = onSnapshot(collection(db, 'usuarios'), (snap) => {
-      const users = snap.docs.map(doc => doc.data());
+      const users = snap.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+      setTeamMembers(users);
       const singers = users.filter(u => u.instrumentos?.includes('Voz Principal') || u.instrumentos?.includes('Coros'));
-      setCantantesDisponibles(singers.map(s => s.nombre));
+      setCantantesDisponibles(singers.map(s => s.nombre || s.displayName || s.email));
     });
     return () => unsub();
   }, []);
@@ -766,6 +770,7 @@ const EditSong = ({ user }) => {
         fechaCreacion: new Date().toISOString()
       }).catch(e => console.error(e));
     } catch (err) {
+      console.error('Error al subir PDF:', err);
       showToast("Error al subir el PDF.");
     } finally {
       setIsSaving(false);
@@ -796,6 +801,7 @@ const EditSong = ({ user }) => {
       setCustomStemName(''); // Limpiar el nombre personalizado después de subir
       setNombreStem('Click'); // Restablecer a la opción predeterminada
     } catch (err) {
+      console.error('Error al subir stem:', err);
       showToast("Error al subir la pista.");
     } finally {
       setIsSaving(false);
@@ -993,21 +999,64 @@ const EditSong = ({ user }) => {
         }
       } else if (lyricsChanged) {
         try {
-          await updateSongContent(id, savedData.letraRaw);
+          await updateSongContent(id, savedData.letraRaw, previous.letraRaw);
           results.content = 'confirmed';
           commitConfirmedPatch({ letraRaw: savedData.letraRaw });
         } catch (error) {
-          failures.push({ area: 'letra', error });
+          // El fallback transaccional SEGURO solo se activa si:
+          // 1. El usuario es inequívocamente el Dueño (isOwnerUser(user)).
+          // 2. El error es estrictamente de contrato legacy del backend (HTTP 400 "Payload inválido").
+          // 3. Existe una versión original confiable cargada al iniciar el editor (previous.letraRaw).
+          // NUNCA se activa ante errores de red, permisos, validación o si no es el dueño.
+          if (isOwnerUser(user) && isLegacyContractError(error) && typeof previous.letraRaw === 'string') {
+            try {
+              const pendingMetadata = Object.keys(metadataChanges).length ? metadataChanges : null;
+              await saveSongOwnerLegacyFallback({
+                songId: id,
+                user,
+                originalSnapshot: previous,
+                changes: {
+                  letraRaw: savedData.letraRaw,
+                  ...(pendingMetadata ? { metadata: pendingMetadata } : {})
+                }
+              });
+              results.content = 'confirmed';
+              commitConfirmedPatch({ letraRaw: savedData.letraRaw });
+              if (pendingMetadata) {
+                results.metadata = 'confirmed';
+                commitConfirmedPatch(pendingMetadata);
+              }
+            } catch (fallbackError) {
+              failures.push({ area: 'letra', error: fallbackError });
+            }
+          } else {
+            failures.push({ area: 'letra', error });
+          }
         }
       }
 
-      if (Object.keys(metadataChanges).length) {
+      if (Object.keys(metadataChanges).length && results.metadata !== 'confirmed') {
         try {
           await updateSongMetadata(id, metadataChanges);
           results.metadata = 'confirmed';
           commitConfirmedPatch(metadataChanges);
         } catch (error) {
-          failures.push({ area: 'metadatos', error });
+          if (isOwnerUser(user) && isLegacyContractError(error) && typeof previous.letraRaw === 'string') {
+            try {
+              await saveSongOwnerLegacyFallback({
+                songId: id,
+                user,
+                originalSnapshot: previous,
+                changes: { metadata: metadataChanges }
+              });
+              results.metadata = 'confirmed';
+              commitConfirmedPatch(metadataChanges);
+            } catch (fallbackError) {
+              failures.push({ area: 'metadatos', error: fallbackError });
+            }
+          } else {
+            failures.push({ area: 'metadatos', error });
+          }
         }
       }
 
@@ -1026,8 +1075,16 @@ const EditSong = ({ user }) => {
       if (failures.length) {
         const confirmed = Object.entries(results).filter(([, status]) => status === 'confirmed').map(([area]) => area);
         const pending = failures.map(({ area }) => area);
-        const prefix = confirmed.length ? `Guardado confirmado: ${confirmed.join(', ')}. ` : '';
-        showToast(`${prefix}Pendiente: ${pending.join(', ')}. Tus cambios se conservaron.`);
+        const prefix = confirmed.length ? `Guardado parcial confirmado: ${confirmed.join(', ')}. ` : '';
+        const conflict = failures.find(f => f.error?.code === 'failed-precondition' && (
+          f.error?.details?.conflictType === 'CONCURRENCY_CONFLICT' ||
+          String(f.error?.message || '').includes('modificada por otro usuario')
+        ));
+        if (conflict) {
+          showToast(`Conflicto de concurrencia: La canción fue modificada por otro usuario mientras editabas. Tu borrador está seguro en pantalla.`, 'error');
+        } else {
+          showToast(`${prefix}Pendiente: ${pending.join(', ')}. Tus cambios se conservaron.`);
+        }
         return false;
       }
 
@@ -1094,12 +1151,28 @@ const EditSong = ({ user }) => {
     return <div className="flex justify-center items-center h-64 text-zinc-500 font-bold animate-pulse">Cargando cancion...</div>;
   }
 
-  if (user?.rol === 'musico') {
+  const isOwner = isOwnerUser(user);
+  const canEditLyrics = isOwner || hasPermission(user, PERMISSIONS.SONGS_EDIT_LYRICS);
+  const canEditChords = isOwner || hasPermission(user, PERMISSIONS.SONGS_EDIT_CHORDS);
+  const canEditStructure = isOwner || hasPermission(user, PERMISSIONS.SONGS_EDIT_STRUCTURE);
+  const canEditMetadata = isOwner || hasPermission(user, PERMISSIONS.SONGS_EDIT_METADATA);
+  const canEditAny = canEditLyrics || canEditChords || canEditStructure || canEditMetadata;
+  const hasAllSongPermissions = canEditLyrics && canEditChords && canEditStructure && canEditMetadata;
+  const canViewSongs = isOwner || hasPermission(user, PERMISSIONS.SONGS_VIEW) || canEditAny;
+
+  if (!canViewSongs) {
     return (
-      <div className="flex flex-col items-center justify-center h-64 text-center">
+      <div className="flex flex-col items-center justify-center h-64 text-center p-6 bg-zinc-950 rounded-3xl border border-white/10 max-w-md mx-auto my-12">
         <AlertCircle size={48} className="text-red-500 mb-4" />
-        <h2 className="text-2xl font-bold text-zinc-900">Acceso Denegado</h2>
-        <p className="text-zinc-500 mt-2">Los musicos no tienen permisos para editar canciones.</p>
+        <h2 className="text-2xl font-black text-white">Acceso Denegado</h2>
+        <p className="text-zinc-400 mt-2 text-sm">No tienes permisos para ver ni editar canciones en KADOSH.</p>
+        <button
+          type="button"
+          onClick={() => navigate(returnTo)}
+          className="mt-6 px-4 py-2 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-xs font-bold transition-colors"
+        >
+          Volver
+        </button>
       </div>
     );
   }
@@ -1124,86 +1197,188 @@ const EditSong = ({ user }) => {
         letraRaw,
         youtubeUrl
       }));
-    } catch (_) {}
+    } catch {
+      // Ignorar error de guardado en sessionStorage
+    }
     navigate('/music-ai');
   };
 
   return (
     <div className="max-w-5xl mx-auto animate-in fade-in duration-500">
-      <header className="mb-8 flex flex-col md:flex-row items-start md:items-center justify-between gap-4 rounded-3xl border border-white/10 bg-zinc-950/45 p-5 md:p-6 backdrop-blur-sm">
-        <div className="flex items-center gap-3">
+      {/* Cabecera Compacta Responsiva (Móvil y Escritorio) */}
+      <header className="mb-4 sm:mb-6 flex flex-row items-center justify-between gap-2 sm:gap-4 rounded-2xl sm:rounded-3xl border border-white/10 bg-zinc-950/45 p-3.5 sm:p-5 md:p-6 backdrop-blur-sm">
+        <div className="flex items-center gap-2.5 sm:gap-3">
+          <div className="p-2 sm:p-3 bg-amber-500/10 text-amber-300 border border-amber-500/20 rounded-xl sm:rounded-2xl shrink-0">
+            <Edit3 size={22} className="sm:w-7 sm:h-7" />
+          </div>
+          <div>
+            <h1 className="text-lg sm:text-2xl md:text-3xl font-black text-white tracking-tight">Editar Canción</h1>
+            <p className="text-zinc-400 text-xs sm:text-sm font-medium hidden sm:block">Gestiona contenido, tonos, pistas de audio y recursos de ensayo.</p>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2">
           {canAccessMusicAI(user) && (
             <button
               type="button"
               onClick={handleOpenMusicAI}
-              className="inline-flex items-center gap-2 rounded-xl border border-violet-500/30 bg-violet-500/10 px-3.5 py-2 text-xs font-black uppercase text-violet-300 hover:bg-violet-500/20 transition-colors shadow-sm"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-violet-500/30 bg-violet-500/10 px-2.5 sm:px-3.5 py-1.5 sm:py-2 text-[11px] sm:text-xs font-black uppercase text-violet-300 hover:bg-violet-500/20 transition-colors shadow-sm shrink-0"
               title="Abrir en KADOSH Music AI para estructurar letras y acordes"
             >
-              <Sparkles size={14} className="text-violet-400" />
-              <span>Preparar con Music AI</span>
+              <Sparkles size={13} className="text-violet-400" />
+              <span className="hidden sm:inline">Music AI</span>
             </button>
           )}
 
-          <div className="p-3 bg-amber-500/10 text-amber-300 border border-amber-500/20 rounded-2xl">
-            <Edit3 size={28} />
-          </div>
-          <div>
-            <h1 className="text-3xl font-black text-white tracking-tight">Editar Cancion</h1>
-          <p className="text-zinc-400 mt-1 text-sm font-medium">Gestiona contenido, tonos, pistas de audio y recursos de ensayo.</p>
-          </div>
+          <button onClick={requestExit} className="kp-button-secondary inline-flex items-center gap-1.5 px-3 sm:px-4 py-1.5 sm:py-2 rounded-xl font-bold text-xs sm:text-sm transition-colors active:scale-95 shrink-0">
+            <ArrowLeft size={15} />
+            <span>Volver</span>
+          </button>
         </div>
-        <button onClick={requestExit} className="kp-button-secondary flex w-full md:w-auto justify-center items-center gap-2 px-4 py-2.5 rounded-xl font-bold text-sm transition-colors active:scale-95">
-          <ArrowLeft size={16} />
-          Volver
-        </button>
       </header>
 
-      <div className={`mb-5 flex flex-wrap items-center justify-between gap-3 rounded-3xl border p-4 ${
+      {/* Barra de Estado Compacta (Guardado + Calidad) */}
+      <div className={`mb-4 flex flex-wrap items-center justify-between gap-2 rounded-2xl border p-2.5 sm:p-3 text-xs ${
         isDirty
           ? 'border-amber-500/25 bg-amber-500/10 text-amber-100'
           : 'border-emerald-500/20 bg-emerald-500/10 text-emerald-100'
       }`}>
-        <div>
-          <p className="text-xs font-black uppercase tracking-[0.2em]">
-            {isDirty ? 'Cambios sin guardar' : 'Todos los cambios guardados'}
-          </p>
-          <p className="mt-1 text-xs font-semibold opacity-80">
+        <div className="flex items-center gap-2">
+          <span className={`w-2 h-2 rounded-full shrink-0 ${isDirty ? 'bg-amber-400 animate-pulse' : 'bg-emerald-400'}`} />
+          <span className="font-black uppercase tracking-wider text-[11px]">
+            {isDirty ? 'Cambios sin guardar' : 'Guardado'}
+          </span>
+          <span className="text-zinc-500 hidden md:inline">•</span>
+          <span className="text-[11px] opacity-75 hidden md:inline">
             {isDirty
-              ? 'Guarda antes de salir para no perder los cambios de esta cancion.'
-              : 'El contenido actual coincide con la ultima version guardada.'}
-          </p>
+              ? 'Guarda antes de salir para no perder los cambios.'
+              : 'El contenido coincide con la última versión guardada.'}
+          </span>
         </div>
-        {isDirty && (
+
+        <div className="flex items-center gap-1.5 overflow-x-auto scrollbar-none">
+          {qualityBadges.map(badge => (
+            <span
+              key={badge.label}
+              className={`rounded-full border px-2 py-0.5 text-[9px] font-black uppercase tracking-wider shrink-0 ${
+                badge.tone === 'success'
+                  ? 'border-emerald-500/20 bg-emerald-500/10 text-emerald-300'
+                  : badge.tone === 'warning'
+                    ? 'border-amber-500/20 bg-amber-500/10 text-amber-300'
+                    : 'border-zinc-500/20 bg-zinc-500/10 text-zinc-400'
+              }`}
+            >
+              {badge.label}
+            </span>
+          ))}
+
+          {isDirty && (
+            <button
+              type="button"
+              onClick={() => handleSave({ navigateOnSuccess: false })}
+              disabled={isSaving || !canEditAny}
+              title={!canEditAny ? 'Solo consulta (sin permisos de guardado)' : 'Guardar'}
+              className="ml-1 rounded-xl bg-amber-500 px-3 py-1 text-[11px] font-black uppercase tracking-wide text-zinc-950 hover:bg-amber-400 disabled:opacity-50 transition-all shrink-0"
+            >
+              {isSaving ? '...' : !canEditAny ? 'Consulta' : 'Guardar'}
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Selector de Modo de Edición: KADOSH Studio vs Clásico */}
+      <div className="mb-4 sm:mb-6 flex flex-row items-center justify-between gap-2 p-1.5 sm:p-2 rounded-2xl sm:rounded-3xl bg-zinc-950/60 border border-white/10 backdrop-blur-sm">
+        <div className="flex items-center gap-1.5 sm:gap-2">
           <button
             type="button"
-            onClick={() => handleSave({ navigateOnSuccess: false })}
-            disabled={isSaving}
-            className="rounded-2xl bg-amber-500 px-4 py-2.5 text-xs font-black uppercase tracking-wide text-zinc-950 hover:bg-amber-400 disabled:cursor-not-allowed disabled:opacity-60"
-          >
-            {isSaving ? 'Guardando...' : 'Guardar ahora'}
-          </button>
-        )}
-      </div>
-
-      <div className="mb-8 flex flex-wrap items-center gap-2 rounded-3xl border border-white/10 bg-zinc-950/35 p-4">
-        <span className="text-xs font-black uppercase tracking-widest text-zinc-500">Estado de calidad</span>
-        {qualityBadges.map(badge => (
-          <span
-            key={badge.label}
-            className={`rounded-full border px-3 py-1 text-[10px] font-black uppercase tracking-widest ${
-              badge.tone === 'success'
-                ? 'border-emerald-500/20 bg-emerald-500/10 text-emerald-300'
-                : badge.tone === 'warning'
-                  ? 'border-amber-500/20 bg-amber-500/10 text-amber-300'
-                  : 'border-zinc-500/20 bg-zinc-500/10 text-zinc-400'
+            onClick={() => setEditorMode('studio')}
+            className={`inline-flex items-center gap-1.5 sm:gap-2 px-3 sm:px-4 py-2 sm:py-2.5 rounded-xl sm:rounded-2xl text-xs font-black uppercase tracking-wider transition-all ${
+              editorMode === 'studio'
+                ? 'bg-amber-500 text-zinc-950 shadow-lg shadow-amber-500/20 scale-[1.02]'
+                : 'text-zinc-400 hover:text-white hover:bg-zinc-900/60'
             }`}
           >
-            {badge.label}
-          </span>
-        ))}
+            <Sparkles size={14} className={editorMode === 'studio' ? 'text-zinc-950' : 'text-amber-400'} />
+            <span>KADOSH Studio</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setEditorMode('classic')}
+            className={`inline-flex items-center gap-1.5 sm:gap-2 px-3 sm:px-4 py-2 sm:py-2.5 rounded-xl sm:rounded-2xl text-xs font-black uppercase tracking-wider transition-all ${
+              editorMode === 'classic'
+                ? 'bg-zinc-800 text-white shadow-md border border-white/10 scale-[1.02]'
+                : 'text-zinc-400 hover:text-white hover:bg-zinc-900/60'
+            }`}
+          >
+            <Edit3 size={14} />
+            <span>Editor Clásico</span>
+          </button>
+        </div>
+
+        <span className="text-[11px] text-zinc-500 font-bold px-2 hidden md:inline">
+          {editorMode === 'studio'
+            ? 'Edición guiada en 5 pasos (Datos, Estructura, Letra, Acordes, Vista previa)'
+            : 'Formulario estándar y editor de texto sin procesar'}
+        </span>
       </div>
 
+      {editorMode === 'studio' ? (
+        <KadoshStudio
+          titulo={titulo}
+          setTitulo={setTitulo}
+          artista={artista}
+          setArtista={setArtista}
+          tono={tono}
+          setTono={setTono}
+          bpm={bpm}
+          setBpm={setBpm}
+          etiquetas={etiquetas}
+          setEtiquetas={setEtiquetas}
+          tonosCantantes={tonosCantantes}
+          setTonosCantantes={setTonosCantantes}
+          onOpenSingerModal={() => setShowSingerModal(true)}
+          tonosDisponibles={TONOS_DISPONIBLES}
+          etiquetasDisponibles={ETIQUETAS_DISPONIBLES}
+          detectedKey={detectedKey}
+          letraRaw={letraRaw}
+          setLetraRaw={setLetraRaw}
+          fondoUrl={fondoUrl}
+          projectionStyle={projectionStyle}
+          onProjectionStyleChange={setProjectionStyle}
+          handleSave={handleSave}
+          isSaving={isSaving}
+          isDirty={isDirty}
+          user={user}
+        />
+      ) : (
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-8">
+        {!hasAllSongPermissions && (
+          <div className="col-span-1 lg:col-span-2 p-4 rounded-2xl border border-amber-500/30 bg-gradient-to-r from-amber-500/10 via-zinc-900 to-zinc-950 text-zinc-200 shadow-lg">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-start gap-3">
+                <Lock className="text-amber-400 shrink-0 mt-0.5" size={18} />
+                <div>
+                  <h4 className="text-xs font-black uppercase tracking-wider text-amber-300">
+                    🔒 Edición de texto plano restringida
+                  </h4>
+                  <p className="text-xs text-zinc-300 mt-0.5">
+                    Tienes permisos parciales de edición. Para evitar desajustes accidentales entre acordes, letra y estructura, la edición en texto sin procesar está bloqueada. Utiliza KADOSH Studio para modificar de forma segura los elementos autorizados.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditorMode('studio')}
+                className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-zinc-950 font-black text-xs uppercase tracking-wider shadow-md shrink-0 active:scale-95 transition-all"
+              >
+                <Sparkles size={14} />
+                <span>Abrir KADOSH Studio</span>
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Metadatos */}
         <div className="kp-card p-6 rounded-3xl h-fit grid grid-cols-1 sm:grid-cols-2 gap-4">
             <SongMetadataForm
@@ -1225,6 +1400,7 @@ const EditSong = ({ user }) => {
               normalizeKey={normalizeKey}
               formatoAcordes={formatoAcordes}
               notacion={notacion}
+              canEditMetadata={canEditMetadata}
             />
 
             <SongResourcesPanel
@@ -1234,9 +1410,9 @@ const EditSong = ({ user }) => {
               isUploadingFondo={isSaving}
               projectionStyle={projectionStyle}
               onProjectionStyleChange={setProjectionStyle}
-              canEditProjectionStyle={v21Capability.canEditProjectionStyle}
-              canEditFormatting={v21Capability.canEditFormatting}
-              lyricFormattingEditor={v21Capability.canEditFormatting && <LyricFormattingDraftEditor
+              canEditProjectionStyle={canEditLyrics && v21Capability.canEditProjectionStyle}
+              canEditFormatting={canEditLyrics && v21Capability.canEditFormatting}
+              lyricFormattingEditor={canEditLyrics && v21Capability.canEditFormatting && <LyricFormattingDraftEditor
                 key={id}
                 lyricsRaw={letraRaw}
                 sections={parsedSections}
@@ -1296,9 +1472,13 @@ const EditSong = ({ user }) => {
             />
 
             <div className="col-span-2 pt-4 mt-2 border-t border-zinc-100 dark:border-zinc-800">
-              <button onClick={handleSave} disabled={isSaving} className="kp-button-primary w-full flex items-center justify-center gap-2 py-3 px-6 rounded-xl text-sm font-bold disabled:opacity-50 transition-all active:scale-95">
-                <Save size={18} />
-                {isSaving ? 'Guardando...' : 'Guardar Cambios'}
+              <button
+                onClick={canEditAny ? handleSave : undefined}
+                disabled={isSaving || !canEditAny}
+                className="kp-button-primary w-full flex items-center justify-center gap-2 py-3 px-6 rounded-xl text-sm font-bold disabled:opacity-50 transition-all active:scale-95"
+              >
+                {!canEditAny ? <Lock size={18} /> : <Save size={18} />}
+                <span>{isSaving ? 'Guardando...' : !canEditAny ? 'Solo Consulta (Sin Permisos de Guardado)' : 'Guardar Cambios'}</span>
               </button>
             </div>
         </div>
@@ -1321,7 +1501,13 @@ const EditSong = ({ user }) => {
             </label>
             <div className="flex flex-wrap gap-2 mb-3">
               {['Intro', 'Verso 1', 'Verso 2', 'Pre-Coro', 'Pre-Coro 2', 'Coro', 'Puente', 'Instrumental', 'Espontáneo'].map(tag => (
-                <button key={tag} type="button" onClick={() => insertarEtiqueta(tag)} className="px-3 py-1 text-xs font-bold bg-blue-50 text-blue-700 hover:bg-blue-100 rounded-lg border border-blue-200 transition-colors active:scale-95">
+                <button
+                  key={tag}
+                  type="button"
+                  onClick={() => insertarEtiqueta(tag)}
+                  disabled={!hasAllSongPermissions || !canEditStructure}
+                  className="px-3 py-1 text-xs font-bold bg-blue-50 text-blue-700 hover:bg-blue-100 rounded-lg border border-blue-200 transition-colors active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed"
+                >
                   + {tag}
                 </button>
               ))}
@@ -1330,16 +1516,16 @@ const EditSong = ({ user }) => {
               <button
                 type="button"
                 onClick={handleCleanFormat}
-                disabled={!letraRaw.trim()}
-                className="px-3 py-1.5 text-xs font-bold bg-amber-50 text-amber-700 hover:bg-amber-100 rounded-lg border border-amber-200 transition-colors disabled:opacity-50 flex items-center gap-1"
+                disabled={!letraRaw.trim() || !hasAllSongPermissions || !canEditStructure || !canEditLyrics}
+                className="px-3 py-1.5 text-xs font-bold bg-amber-50 text-amber-700 hover:bg-amber-100 rounded-lg border border-amber-200 transition-colors disabled:opacity-50 flex items-center gap-1 disabled:cursor-not-allowed"
               >
                 <Scissors size={13}/> Limpiar formato
               </button>
               <button
                 type="button"
                 onClick={handleDetectSections}
-                disabled={!letraRaw.trim()}
-                className="px-3 py-1.5 text-xs font-bold bg-emerald-50 text-emerald-700 hover:bg-emerald-100 rounded-lg border border-emerald-200 transition-colors disabled:opacity-50 flex items-center gap-1"
+                disabled={!letraRaw.trim() || !hasAllSongPermissions || !canEditStructure}
+                className="px-3 py-1.5 text-xs font-bold bg-emerald-50 text-emerald-700 hover:bg-emerald-100 rounded-lg border border-emerald-200 transition-colors disabled:opacity-50 flex items-center gap-1 disabled:cursor-not-allowed"
               >
                 <Wand2 size={13}/> Detectar secciones
               </button>
@@ -1347,7 +1533,13 @@ const EditSong = ({ user }) => {
 
             <div className="flex flex-wrap gap-2 mb-3">
               {CUE_PRESETS.map(cue => (
-                <button key={cue} type="button" onClick={() => insertarIndicacion(cue)} className="px-3 py-1 text-xs font-bold bg-violet-50 text-violet-700 hover:bg-violet-100 rounded-lg border border-violet-200 transition-colors active:scale-95">
+                <button
+                  key={cue}
+                  type="button"
+                  onClick={() => insertarIndicacion(cue)}
+                  disabled={!hasAllSongPermissions || !canEditStructure}
+                  className="px-3 py-1 text-xs font-bold bg-violet-50 text-violet-700 hover:bg-violet-100 rounded-lg border border-violet-200 transition-colors active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed"
+                >
                   * {cue}
                 </button>
               ))}
@@ -1366,46 +1558,28 @@ const EditSong = ({ user }) => {
           </div>
           <textarea 
             value={letraRaw} 
-            onChange={(e) => setLetraRaw(e.target.value)} 
-            className="kp-input flex-1 w-full p-4 rounded-2xl text-sm font-mono whitespace-pre-wrap resize-none"
+            onChange={(e) => hasAllSongPermissions && setLetraRaw(e.target.value)} 
+            readOnly={!hasAllSongPermissions}
+            className={`kp-input flex-1 w-full p-4 rounded-2xl text-sm font-mono whitespace-pre-wrap resize-none ${
+              !hasAllSongPermissions ? 'bg-zinc-950/70 text-zinc-300 cursor-not-allowed border-amber-500/20' : ''
+            }`}
           ></textarea>
         </div>
       </div>
-
-      {/* Modal de Cantantes */}
-      {showSingerModal && (
-        <div className="fixed inset-0 bg-black/60 flex items-center justify-center z-50 p-4 animate-in fade-in">
-          <div className="bg-white dark:bg-zinc-900 rounded-3xl shadow-2xl max-w-md w-full overflow-hidden flex flex-col border border-zinc-200 dark:border-zinc-800">
-            <div className="p-4 border-b border-zinc-100 dark:border-zinc-800 flex justify-between items-center bg-zinc-50 dark:bg-zinc-950">
-              <h3 className="font-bold text-zinc-900 dark:text-white">Asignar Tonos por Cantante</h3>
-              <button type="button" onClick={() => setShowSingerModal(false)} className="text-zinc-400 hover:text-zinc-600 dark:hover:text-zinc-300"><X size={20}/></button>
-            </div>
-            <div className="p-4 space-y-2 max-h-[60vh] overflow-y-auto bg-white dark:bg-zinc-900">
-              {allSingers.length === 0 ? (
-                <p className="text-xs text-zinc-500 italic text-center py-4">No hay integrantes con el rol de Voz Principal o Coros.</p>
-              ) : (
-                allSingers.map(cantante => {
-                  const isSelected = tonosCantantes[cantante] !== undefined;
-                  return (
-                    <div key={cantante} onClick={() => toggleSingerTone(cantante)} className={`flex items-center gap-2 p-2 rounded-lg border transition-colors cursor-pointer ${isSelected ? 'bg-blue-50 dark:bg-blue-500/10 border-blue-200 dark:border-blue-500/30' : 'bg-white dark:bg-zinc-900 border-zinc-200 dark:border-zinc-800 hover:bg-zinc-50 dark:hover:bg-zinc-800'}`}>
-                      <label className="flex items-center gap-2 flex-1 cursor-pointer">
-                        <input type="checkbox" checked={isSelected} onChange={() => toggleSingerTone(cantante)} onClick={(e) => e.stopPropagation()} className="rounded text-blue-600 focus:ring-blue-500 border-zinc-300" />
-                        <span className="text-xs font-bold text-zinc-700 dark:text-zinc-300 truncate">{cantante}</span>
-                      </label>
-                      {isSelected && (
-                        <input type="text" placeholder="Tono" value={tonosCantantes[cantante] || ''} onClick={(e) => e.stopPropagation()} onChange={(e) => setTonosCantantes({...tonosCantantes, [cantante]: e.target.value})} className="w-16 p-1 border border-zinc-200 dark:border-zinc-700 rounded text-xs focus:ring-blue-500 focus:border-blue-500 bg-white dark:bg-zinc-950 dark:text-white text-center font-bold uppercase" maxLength={3} title="Tono para este cantante" />
-                      )}
-                    </div>
-                  );
-                })
-              )}
-            </div>
-            <div className="p-4 border-t border-zinc-100 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 flex justify-end">
-              <button type="button" onClick={() => setShowSingerModal(false)} className="px-6 py-2 bg-blue-600 hover:bg-blue-700 text-white text-sm font-bold rounded-xl transition-all active:scale-95">Listo</button>
-            </div>
-          </div>
-        </div>
       )}
+
+      {/* Modal Rediseñado Profesional de Cantantes */}
+      <SingerToneModal
+        isOpen={showSingerModal}
+        onClose={() => setShowSingerModal(false)}
+        songTitle={titulo}
+        originalKey={tono}
+        tonosCantantes={tonosCantantes}
+        onApply={(newTonos) => setTonosCantantes(newTonos)}
+        teamMembers={teamMembers}
+        allSingers={allSingers}
+        tonosDisponibles={TONOS_DISPONIBLES}
+      />
 
       {showUnsavedModal && (
         <div className="fixed inset-0 z-[70] flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm animate-in fade-in">
@@ -1440,10 +1614,10 @@ const EditSong = ({ user }) => {
               <button
                 type="button"
                 onClick={handleSaveAndExit}
-                disabled={isSaving || isSavingAndExiting}
+                disabled={isSaving || isSavingAndExiting || !canEditAny}
                 className="rounded-2xl bg-emerald-600 px-4 py-3 text-xs font-black uppercase text-white hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-60"
               >
-                {isSavingAndExiting ? 'Guardando...' : 'Guardar y salir'}
+                {isSavingAndExiting ? 'Guardando...' : !canEditAny ? 'Solo consulta' : 'Guardar y salir'}
               </button>
             </div>
           </div>

@@ -8,10 +8,23 @@ import UpdateCenter from '../admin/UpdateCenter';
 
 const GlobalUpdateCenter = () => {
   const [user, setUser] = useState(null);
+  const [pathname, setPathname] = useState(() => (typeof window !== 'undefined' ? window.location.pathname : '/'));
   const [open, setOpen] = useState(() => {
     if (typeof window === 'undefined') return false;
     return new URLSearchParams(window.location.search).get('updates') === '1';
   });
+
+  useEffect(() => {
+    const updatePath = () => {
+      if (typeof window !== 'undefined') setPathname(window.location.pathname);
+    };
+    window.addEventListener('popstate', updatePath);
+    const interval = setInterval(updatePath, 500);
+    return () => {
+      window.removeEventListener('popstate', updatePath);
+      clearInterval(interval);
+    };
+  }, []);
 
   useEffect(() => onAuthStateChanged(getAuth(), async (firebaseUser) => {
     if (!firebaseUser) {
@@ -36,7 +49,8 @@ const GlobalUpdateCenter = () => {
     window.history.replaceState({}, '', `${url.pathname}${url.search}${url.hash}`);
   };
 
-  if (!user || !isOwner(user)) return null;
+  const isHome = pathname === '/' || pathname === '';
+  if (!user || !isOwner(user) || !isHome) return null;
 
   return (
     <>

@@ -1,7 +1,7 @@
 ﻿import React, { useState, useEffect } from 'react';
-import { collection, onSnapshot, addDoc, deleteDoc, doc, updateDoc } from 'firebase/firestore';
+import { collection, onSnapshot, addDoc, deleteDoc, doc, updateDoc, getDocsFromServer, getDocs, getDocFromServer } from 'firebase/firestore';
 import { db } from '../../config/firebase';
-import { Calendar, Music, Users, Save, Trash2, Clock, CheckSquare, AlertCircle, GripVertical, Plus, FileText, AlignLeft, X, Tag, Share2, Copy, Search, Edit3, CheckCircle, RotateCcw, ChevronDown, ChevronUp, Check } from 'lucide-react';
+import { Calendar, Music, Users, Save, Trash2, Clock, CheckSquare, AlertCircle, GripVertical, Plus, FileText, AlignLeft, X, Tag, Share2, Copy, Search, Edit3, CheckCircle, RotateCcw, ChevronDown, ChevronUp, Check, RefreshCw } from 'lucide-react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { traducirAcorde } from '../../utils/musicCore';
 import { getEventChoirAssignments, getEventChoirsForSong, getEventSingerAssignments, getEventSingerForSong, getSingerTone, getSongBaseKey } from '../../utils/songAssignments';
@@ -31,6 +31,9 @@ const EventManagement = ({ user }) => {
   const [canciones, setCanciones] = useState([]);
   const [usuarios, setUsuarios] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [isFromCache, setIsFromCache] = useState(false);
+  const [isSyncing, setIsSyncing] = useState(false);
+  const [syncError, setSyncError] = useState(null);
 
   // Formulario
   const [titulo, setTitulo] = useState('');
@@ -54,6 +57,8 @@ const EventManagement = ({ user }) => {
   
   // Nuevos estados para Fase 1
   const [editingEventId, setEditingEventId] = useState(null);
+  const [bibleOutlineToCopy, setBibleOutlineToCopy] = useState(null);
+  const [quickMessageHistoryToCopy, setQuickMessageHistoryToCopy] = useState(null);
   const [estadoAsistenciaActual, setEstadoAsistenciaActual] = useState({});
   const [searchTerm, setSearchTerm] = useState('');
   const [showDropdown, setShowDropdown] = useState(false);
@@ -73,38 +78,82 @@ const EventManagement = ({ user }) => {
   const showToast = (message, type = 'error') => notify(message, { type });
   const canManageSetlists = hasAnyPermission(user, [PERMISSIONS.EVENTS_EDIT, PERMISSIONS.SETLISTS_ADD_SONG, PERMISSIONS.SETLISTS_REMOVE_SONG, PERMISSIONS.SETLISTS_REORDER, PERMISSIONS.SETLISTS_MANAGE]);
 
+  const processAndSetEvents = (docs = []) => {
+    let data = docs.map(d => ({ id: d.id, ...(typeof d.data === 'function' ? d.data() : d) }));
+    data.sort((a, b) => {
+      const dateA = parseAppDate(a.fecha);
+      const dateB = parseAppDate(b.fecha);
+      if (!dateA && !dateB) return 0;
+      if (!dateA) return 1;
+      if (!dateB) return -1;
+      return dateA - dateB;
+    });
+    setEventos(data);
+
+    const map = {};
+    const hoy = new Date();
+    data.forEach(ev => {
+      const eventDate = parseAppDate(ev.fecha);
+      if (!eventDate) return;
+      if (eventDate <= hoy) {
+        const ids = getEventSongIds(ev);
+        ids.forEach(id => {
+          const lastDate = parseAppDate(map[id]);
+          if (!lastDate || eventDate > lastDate) {
+            map[id] = ev.fecha;
+          }
+        });
+      }
+    });
+    setLastPlayedMap(map);
+    setLoading(false);
+  };
+
+  const syncEventsWithServer = async (silent = false) => {
+    setIsSyncing(true);
+    try {
+      const serverSnap = await getDocsFromServer(collection(db, 'eventos'));
+      processAndSetEvents(serverSnap.docs);
+      setIsFromCache(false);
+      setSyncError(null);
+      if (!silent) showToast("Eventos sincronizados con el servidor.", "success");
+    } catch (err) {
+      console.warn("Sincronización manual directa:", err);
+      try {
+        const fallbackSnap = await getDocs(collection(db, 'eventos'));
+        processAndSetEvents(fallbackSnap.docs);
+      } catch (fErr) {}
+      if (!silent) showToast("Mostrando datos locales de agenda.", "info");
+    } finally {
+      setIsSyncing(false);
+    }
+  };
+
   // Cargar datos en tiempo real (Eventos, Canciones y Usuarios)
   useEffect(() => {
     const unsubEventos = onSnapshot(collection(db, 'eventos'), (snap) => {
-      let data = snap.docs.map(doc => ({ id: doc.id, ...doc.data() }));
-      data.sort((a, b) => {
-        const dateA = parseAppDate(a.fecha);
-        const dateB = parseAppDate(b.fecha);
-        if (!dateA && !dateB) return 0;
-        if (!dateA) return 1;
-        if (!dateB) return -1;
-        return dateA - dateB;
-      }); // Ordenar por fecha
-      setEventos(data);
-
-      // Calcular la última vez que se tocó cada cancion (Idea 4: Anti-Repetición)
-      const map = {};
-      const hoy = new Date();
-      data.forEach(ev => {
-        const eventDate = parseAppDate(ev.fecha);
-        if (!eventDate) return;
-        if (eventDate <= hoy) { // Solo evaluamos eventos que ya pasaron
-          const ids = getEventSongIds(ev);
-          ids.forEach(id => {
-            const lastDate = parseAppDate(map[id]);
-            if (!lastDate || eventDate > lastDate) {
-              map[id] = ev.fecha;
-            }
+      const fromCache = Boolean(snap.metadata?.fromCache);
+      setIsFromCache(fromCache);
+      processAndSetEvents(snap.docs);
+      setSyncError(null);
+      if (fromCache) {
+        getDocsFromServer(collection(db, 'eventos'))
+          .then(serverSnap => {
+            processAndSetEvents(serverSnap.docs);
+            setIsFromCache(false);
+            setSyncError(null);
+          })
+          .catch(err => {
+            console.warn("Revalidación automática diferida:", err);
           });
-        }
-      });
-      setLastPlayedMap(map);
+      }
+    }, (error) => {
+      console.warn("Aviso en listener en tiempo real de eventos:", error);
+      setSyncError("Conexión en segundo plano limitada. Mostrando datos locales.");
       setLoading(false);
+      getDocs(collection(db, 'eventos'))
+        .then(fallbackSnap => processAndSetEvents(fallbackSnap.docs))
+        .catch(fallbackErr => console.warn("Fallback de eventos:", fallbackErr));
     });
 
     const unsubCanciones = onSnapshot(collection(db, 'canciones'), (snap) => {
@@ -114,15 +163,21 @@ const EventManagement = ({ user }) => {
       });
       data.sort((a, b) => a.titulo.localeCompare(b.titulo));
       setCanciones(data);
+    }, (error) => {
+      console.warn('Aviso en listener reactivo de canciones (no bloqueante):', error);
     });
 
     const unsubUsuarios = onSnapshot(collection(db, 'usuarios'), (snap) => {
       let data = snap.docs.map(doc => ({ id: doc.id, nombre: doc.data().nombre, instrumentos: doc.data().instrumentos, rol: doc.data().rol }));
       setUsuarios(data);
+    }, (error) => {
+      console.warn('Aviso en listener reactivo de usuarios (no bloqueante):', error);
     });
 
     const unsubPlantillas = onSnapshot(collection(db, 'plantillasEquipo'), (snap) => {
       setPlantillas(snap.docs.map(d => ({ id: d.id, ...d.data() })));
+    }, (error) => {
+      console.warn('Aviso en listener reactivo de plantillas (no bloqueante):', error);
     });
 
     return () => { unsubEventos(); unsubCanciones(); unsubUsuarios(); unsubPlantillas(); };
@@ -448,9 +503,34 @@ const EventManagement = ({ user }) => {
 
       let eventIdParaNotif = editingEventId;
 
+      if (bibleOutlineToCopy) {
+        eventData.bibleOutline = bibleOutlineToCopy;
+      }
+      if (quickMessageHistoryToCopy) {
+        eventData.quickMessageHistory = quickMessageHistoryToCopy;
+      }
+
       if (editingEventId) {
+        const currentEv = eventos.find(e => e.id === editingEventId);
+        if (currentEv?.bibleOutline && !eventData.bibleOutline) {
+          eventData.bibleOutline = currentEv.bibleOutline;
+        }
+        if (currentEv?.quickMessageHistory && !eventData.quickMessageHistory) {
+          eventData.quickMessageHistory = currentEv.quickMessageHistory;
+        }
         eventData.fechaActualizacion = new Date().toISOString();
         await updateDoc(doc(db, 'eventos', editingEventId), eventData);
+
+        // Confirmar relectura del servidor para asegurar persistencia
+        try {
+          const verifySnap = await getDocFromServer(doc(db, 'eventos', editingEventId));
+          if (verifySnap.exists()) {
+            const updatedEv = { id: editingEventId, ...verifySnap.data() };
+            setEventos(prev => prev.map(e => e.id === editingEventId ? updatedEv : e));
+          }
+        } catch (vErr) {
+          console.warn('Verificación post-actualización:', vErr);
+        }
       } else {
         eventData.estado = 'programado';
         eventData.completado = false;
@@ -458,6 +538,30 @@ const EventManagement = ({ user }) => {
         eventData.fechaCreacion = new Date().toISOString();
         const newDoc = await addDoc(collection(db, 'eventos'), eventData);
         eventIdParaNotif = newDoc.id;
+
+        // Confirmar escritura real en el servidor antes de continuar
+        try {
+          const verifySnap = await getDocFromServer(doc(db, 'eventos', newDoc.id));
+          if (!verifySnap.exists()) {
+            throw new Error('El servidor Firestore no confirmó la persistencia del nuevo evento.');
+          }
+          const confirmedEv = { id: newDoc.id, ...verifySnap.data() };
+          setEventos(prev => {
+            const exists = prev.some(e => e.id === newDoc.id);
+            if (exists) return prev;
+            const next = [confirmedEv, ...prev];
+            return next.sort((a, b) => {
+              const dateA = parseAppDate(a.fecha);
+              const dateB = parseAppDate(b.fecha);
+              if (!dateA && !dateB) return 0;
+              if (!dateA) return 1;
+              if (!dateB) return -1;
+              return dateA - dateB;
+            });
+          });
+        } catch (vErr) {
+          console.warn('Verificación post-creación con getDocFromServer:', vErr);
+        }
       }
 
       if (equipoSeleccionado.length > 0) {
@@ -641,6 +745,8 @@ const EventManagement = ({ user }) => {
   };
 
   const cancelEdit = () => {
+    setBibleOutlineToCopy(null);
+    setQuickMessageHistoryToCopy(null);
     setEditingEventId(null); setTitulo(''); setFecha(''); setFechaEnsayo(''); setLugar(''); setSetlist([]); setNotasGenerales(PLANTILLA_NOTAS); setEquipoSeleccionado([]); setCantantesPorCancion({}); setCorosPorCancion({}); setResponsables({}); setPredicadorId(''); setEnsayoChecklist({}); setEstadoAsistenciaActual({}); setConflictosHorario([]); setConflictosConfirmados(false);
     setShowMobileForm(false);
   };
@@ -669,8 +775,29 @@ const EventManagement = ({ user }) => {
     setConflictosConfirmados(false);
     setEditingEventId(null);
     setFecha(''); setFechaEnsayo('');
+
+    // Preservar bosquejo bíblico y puntos del mensaje
+    if (evento.bibleOutline) {
+      setBibleOutlineToCopy(evento.bibleOutline);
+    } else {
+      setBibleOutlineToCopy(null);
+    }
+    if (Array.isArray(evento.quickMessageHistory) && evento.quickMessageHistory.length > 0) {
+      setQuickMessageHistoryToCopy(evento.quickMessageHistory);
+    } else if (evento.projectorState?.content) {
+      setQuickMessageHistoryToCopy([{
+        id: `quick-${Date.now()}`,
+        title: evento.projectorState.title || evento.projectorState.content,
+        content: evento.projectorState.content,
+        segments: evento.projectorState.segments || [{ text: evento.projectorState.content, color: 'white', bold: true }],
+        alignment: evento.projectorState.alignment || 'center'
+      }]);
+    } else {
+      setQuickMessageHistoryToCopy(null);
+    }
+
     setShowMobileForm(true);
-    showToast("Setlist copiado. Ajusta la fecha y guarda.", "success");
+    showToast("Setlist, referencias bíblicas y puntos copiados. Ajusta la fecha y guarda.", "success");
   };
 
   // Agrupar musicos por instrumento para la convocatoria inteligente
@@ -696,7 +823,7 @@ const EventManagement = ({ user }) => {
   const esAdmin = ['admin', 'dueño'].includes(user?.rol);
 
   const eventosPendientes = eventos.filter(e => !e.completado && e.estado !== 'cancelado');
-  const eventosCompletados = eventos.filter(e => e.completado && e.estado !== 'cancelado').reverse(); // Los más recientes completados arriba
+  const eventosCompletados = eventos.filter(e => e.completado && e.estado !== 'cancelado' && e.id !== 'global').reverse(); // Los más recientes completados arriba
   const eventosCancelados = eventos.filter(e => e.estado === 'cancelado').reverse();
   const songToAdd = songToAddRequest?.songId
     ? canciones.find(song => song.id === songToAddRequest.songId)
@@ -794,11 +921,23 @@ const EventManagement = ({ user }) => {
             <p className="mt-1 text-sm font-medium text-zinc-400">Planifica cultos, selecciona canciones y convoca al equipo.</p>
           </div>
         </div>
-        {esAdmin && (
-          <button type="button" onClick={handleOpenCreateEvent} className="kp-button-primary flex w-full items-center justify-center gap-2 rounded-2xl px-5 py-3 text-sm font-black sm:w-auto">
-            <Plus size={18} /> Programar evento
+        <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
+          <button
+            type="button"
+            onClick={() => syncEventsWithServer(false)}
+            disabled={isSyncing}
+            className="kp-button-secondary flex flex-1 sm:flex-none items-center justify-center gap-2 rounded-2xl px-4 py-3 text-sm font-bold active:scale-95 transition-all"
+            title="Sincronizar eventos con el servidor"
+          >
+            <RefreshCw size={16} className={isSyncing ? "animate-spin text-violet-400" : ""} />
+            {isSyncing ? "Sincronizando..." : "Sincronizar"}
           </button>
-        )}
+          {esAdmin && (
+            <button type="button" onClick={handleOpenCreateEvent} className="kp-button-primary flex flex-1 sm:flex-none items-center justify-center gap-2 rounded-2xl px-5 py-3 text-sm font-black active:scale-95 transition-all">
+              <Plus size={18} /> Programar evento
+            </button>
+          )}
+        </div>
       </header>
 
       <div className="grid grid-cols-1 gap-8 items-start">
@@ -1309,6 +1448,20 @@ const EventManagement = ({ user }) => {
               {eventosPendientes.length === 0 ? (
                 <div className="kp-empty-state text-center py-12 rounded-3xl">
                   <p className="text-zinc-500 font-medium">No hay eventos pendientes.</p>
+                  {isFromCache && (
+                    <div className="mt-4 flex flex-col items-center gap-2">
+                      <p className="text-xs text-amber-400/90 font-medium">Mostrando datos de la memoria local (esperando sincronización con el servidor).</p>
+                      <button
+                        type="button"
+                        onClick={() => syncEventsWithServer(false)}
+                        disabled={isSyncing}
+                        className="kp-button-secondary inline-flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold"
+                      >
+                        <RefreshCw size={14} className={isSyncing ? "animate-spin" : ""} />
+                        {isSyncing ? "Sincronizando..." : "Sincronizar con el servidor ahora"}
+                      </button>
+                    </div>
+                  )}
                 </div>
               ) : (
                 eventosPendientes.map(evento => renderEventoCard(evento))

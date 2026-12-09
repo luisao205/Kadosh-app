@@ -2,7 +2,6 @@
 import { useParams } from 'react-router-dom';
 import { doc, onSnapshot } from 'firebase/firestore';
 import { db } from '../../config/firebase';
-import { Minimize, RefreshCw } from 'lucide-react';
 import AutoFitText from './AutoFitText';
 import RichLyricText from './RichLyricText';
 import BibleAmbientBackground from './BibleAmbientBackground';
@@ -216,16 +215,6 @@ const Proyector = ({ eventoIdOverride, user }) => {
     };
   }, []);
 
-  const salirPantallaCompleta = () => {
-    if (document.fullscreenElement) {
-      document.exitFullscreen().catch((e) => console.error(e));
-    }
-  };
-
-  const refrescarPagina = () => {
-    window.location.reload();
-  };
-
   // Permitir renderizar si hay video principal, aunque no haya letras
   const routedCanvaUpdatedAt = Number(canvaOutput?.updatedAt || 0);
   const routedMediaUpdatedAt = Number(media?.updatedAt || 0);
@@ -294,25 +283,6 @@ const Proyector = ({ eventoIdOverride, user }) => {
 
   return (
     <div className={`fixed inset-0 text-white flex flex-col font-sans selection:bg-transparent overflow-hidden transition-colors duration-500 ${modoTransmision ? 'bg-[#00FF00] justify-end items-start pb-12 md:pb-20' : 'bg-black items-center justify-center p-8 md:p-16'} ${!showControls ? 'cursor-none' : ''}`}>
-      
-      {/* Botones de Control (Ocultos por defecto, aparecen al mover el mouse) */}
-      <div className={`fixed top-4 right-4 z-[100] flex gap-2 transition-opacity duration-300 ${showControls ? 'opacity-100' : 'opacity-0 pointer-events-none'}`}>
-        <button 
-          onClick={refrescarPagina}
-          className="p-3 bg-zinc-900/80 hover:bg-zinc-800 text-white rounded-full shadow-xl border border-white/10 transition-all active:scale-95 flex items-center justify-center"
-          title="Refrescar Proyector"
-        >
-          <RefreshCw size={20} />
-        </button>
-        <button 
-          onClick={salirPantallaCompleta}
-          className="p-3 bg-zinc-900/80 hover:bg-zinc-800 text-white rounded-full shadow-xl border border-white/10 transition-all active:scale-95 flex items-center justify-center"
-          title="Salir de Pantalla Completa"
-        >
-          <Minimize size={20} />
-        </button>
-      </div>
-
       <ProjectorMediaBackground
         url={fondoUrl}
         media={fondoMedia}

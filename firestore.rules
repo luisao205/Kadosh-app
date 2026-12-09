@@ -144,45 +144,59 @@ service cloud.firestore {
         && request.resource.data.projectorState.contentType == contentType;
     }
 
-    function isExactBibleRestore() {
-      return resource.data.projectorState is map
+    function isExactProjectorRestore(contentTypeName) {
+      let previous = resource.data.projectorState.previousProjectionFields;
+      return ('projectorState' in resource.data)
+        && resource.data.projectorState is map
         && resource.data.projectorState.type == 'preaching'
-        && resource.data.projectorState.contentType == 'bible'
-        && resource.data.projectorState.previousProjectionFields is map
-        && request.resource.data.projectorState == resource.data.projectorState.previousProjectionFields.projectorState
-        && request.resource.data.proyectorSlide == resource.data.projectorState.previousProjectionFields.proyectorSlide
-        && request.resource.data.proyectorMedia == resource.data.projectorState.previousProjectionFields.proyectorMedia
-        && request.resource.data.proyectorLogo == resource.data.projectorState.previousProjectionFields.proyectorLogo
-        && request.resource.data.proyectorApagado == resource.data.projectorState.previousProjectionFields.proyectorApagado
-        && request.resource.data.proyectorFondo == resource.data.projectorState.previousProjectionFields.proyectorFondo
-        && request.resource.data.proyectorFondoMedia == resource.data.projectorState.previousProjectionFields.proyectorFondoMedia
-        && request.resource.data.proyectorSongId == resource.data.projectorState.previousProjectionFields.proyectorSongId
-        && request.resource.data.proyectorSlideIndex == resource.data.projectorState.previousProjectionFields.proyectorSlideIndex
-        && request.resource.data.proyectorNextSlide == resource.data.projectorState.previousProjectionFields.proyectorNextSlide
-        && request.resource.data.proyectorNextSong == resource.data.projectorState.previousProjectionFields.proyectorNextSong
-        && request.resource.data.proyectorOffset == resource.data.projectorState.previousProjectionFields.proyectorOffset
-        && request.resource.data.liveState == resource.data.projectorState.previousProjectionFields.liveState
-        && request.resource.data.currentSongId == resource.data.projectorState.previousProjectionFields.currentSongId;
+        && resource.data.projectorState.contentType == contentTypeName
+        && ('previousProjectionFields' in resource.data.projectorState)
+        && previous is map
+        && request.resource.data.get('projectorState', null) == previous.get('projectorState', null)
+        && request.resource.data.get('proyectorSlide', null) == previous.get('proyectorSlide', null)
+        && request.resource.data.get('proyectorMedia', null) == previous.get('proyectorMedia', null)
+        && request.resource.data.get('proyectorLogo', null) == previous.get('proyectorLogo', null)
+        && request.resource.data.get('proyectorApagado', null) == previous.get('proyectorApagado', null)
+        && request.resource.data.get('proyectorFondo', null) == previous.get('proyectorFondo', null)
+        && request.resource.data.get('proyectorFondoMedia', null) == previous.get('proyectorFondoMedia', null)
+        && request.resource.data.get('proyectorSongId', null) == previous.get('proyectorSongId', null)
+        && request.resource.data.get('proyectorSlideIndex', null) == previous.get('proyectorSlideIndex', null)
+        && request.resource.data.get('proyectorNextSlide', null) == previous.get('proyectorNextSlide', null)
+        && request.resource.data.get('proyectorNextSong', null) == previous.get('proyectorNextSong', null)
+        && request.resource.data.get('proyectorOffset', null) == previous.get('proyectorOffset', null)
+        && request.resource.data.get('liveState', null) == previous.get('liveState', null)
+        && request.resource.data.get('currentSongId', null) == previous.get('currentSongId', null);
+    }
+
+    function isExactBibleRestore() {
+      return isExactProjectorRestore('bible');
+    }
+
+    function isExactQuickMessageRestore() {
+      return isExactProjectorRestore('quickMessage');
     }
 
     function isExactBlackoutRestore() {
-      return resource.data.projectorState is map
+      let previous = resource.data.projectorState.previousProjectionFields;
+      return ('projectorState' in resource.data)
+        && resource.data.projectorState is map
         && resource.data.projectorState.type == 'blackout'
-        && resource.data.projectorState.previousProjectionFields is map
-        && request.resource.data.projectorState == resource.data.projectorState.previousProjectionFields.projectorState
-        && request.resource.data.proyectorSlide == resource.data.projectorState.previousProjectionFields.proyectorSlide
-        && request.resource.data.proyectorMedia == resource.data.projectorState.previousProjectionFields.proyectorMedia
-        && request.resource.data.proyectorLogo == resource.data.projectorState.previousProjectionFields.proyectorLogo
-        && request.resource.data.proyectorApagado == resource.data.projectorState.previousProjectionFields.proyectorApagado
-        && request.resource.data.proyectorFondo == resource.data.projectorState.previousProjectionFields.proyectorFondo
-        && request.resource.data.proyectorFondoMedia == resource.data.projectorState.previousProjectionFields.proyectorFondoMedia
-        && request.resource.data.proyectorSongId == resource.data.projectorState.previousProjectionFields.proyectorSongId
-        && request.resource.data.proyectorSlideIndex == resource.data.projectorState.previousProjectionFields.proyectorSlideIndex
-        && request.resource.data.proyectorNextSlide == resource.data.projectorState.previousProjectionFields.proyectorNextSlide
-        && request.resource.data.proyectorNextSong == resource.data.projectorState.previousProjectionFields.proyectorNextSong
-        && request.resource.data.proyectorOffset == resource.data.projectorState.previousProjectionFields.proyectorOffset
-        && request.resource.data.liveState == resource.data.projectorState.previousProjectionFields.liveState
-        && request.resource.data.currentSongId == resource.data.projectorState.previousProjectionFields.currentSongId
+        && ('previousProjectionFields' in resource.data.projectorState)
+        && previous is map
+        && request.resource.data.get('projectorState', null) == previous.get('projectorState', null)
+        && request.resource.data.get('proyectorSlide', null) == previous.get('proyectorSlide', null)
+        && request.resource.data.get('proyectorMedia', null) == previous.get('proyectorMedia', null)
+        && request.resource.data.get('proyectorLogo', null) == previous.get('proyectorLogo', null)
+        && request.resource.data.get('proyectorApagado', null) == previous.get('proyectorApagado', null)
+        && request.resource.data.get('proyectorFondo', null) == previous.get('proyectorFondo', null)
+        && request.resource.data.get('proyectorFondoMedia', null) == previous.get('proyectorFondoMedia', null)
+        && request.resource.data.get('proyectorSongId', null) == previous.get('proyectorSongId', null)
+        && request.resource.data.get('proyectorSlideIndex', null) == previous.get('proyectorSlideIndex', null)
+        && request.resource.data.get('proyectorNextSlide', null) == previous.get('proyectorNextSlide', null)
+        && request.resource.data.get('proyectorNextSong', null) == previous.get('proyectorNextSong', null)
+        && request.resource.data.get('proyectorOffset', null) == previous.get('proyectorOffset', null)
+        && request.resource.data.get('liveState', null) == previous.get('liveState', null)
+        && request.resource.data.get('currentSongId', null) == previous.get('currentSongId', null)
         && onlyEventKeys(bibleProjectionFields())
         && !changedEventKeys().hasAny(['announcementState']);
     }
@@ -190,27 +204,28 @@ service cloud.firestore {
     function blackoutPreviousProjectionIsTrusted() {
       let previous = request.resource.data.projectorState.previousProjectionFields;
       return previous is map
-        && previous.projectorState == resource.data.projectorState
-        && previous.proyectorSlide == resource.data.proyectorSlide
-        && previous.proyectorMedia == resource.data.proyectorMedia
-        && previous.proyectorLogo == resource.data.proyectorLogo
-        && previous.proyectorApagado == resource.data.proyectorApagado
-        && previous.proyectorFondo == resource.data.proyectorFondo
-        && previous.proyectorFondoMedia == resource.data.proyectorFondoMedia
-        && previous.proyectorSongId == resource.data.proyectorSongId
-        && previous.proyectorSlideIndex == resource.data.proyectorSlideIndex
-        && previous.proyectorNextSlide == resource.data.proyectorNextSlide
-        && previous.proyectorNextSong == resource.data.proyectorNextSong
-        && previous.proyectorOffset == resource.data.proyectorOffset
-        && previous.liveState == resource.data.liveState
-        && previous.currentSongId == resource.data.currentSongId;
+        && previous.projectorState == resource.data.get('projectorState', null)
+        && previous.proyectorSlide == resource.data.get('proyectorSlide', null)
+        && previous.proyectorMedia == resource.data.get('proyectorMedia', null)
+        && previous.proyectorLogo == resource.data.get('proyectorLogo', null)
+        && previous.proyectorApagado == resource.data.get('proyectorApagado', null)
+        && previous.proyectorFondo == resource.data.get('proyectorFondo', null)
+        && previous.proyectorFondoMedia == resource.data.get('proyectorFondoMedia', null)
+        && previous.proyectorSongId == resource.data.get('proyectorSongId', null)
+        && previous.proyectorSlideIndex == resource.data.get('proyectorSlideIndex', null)
+        && previous.proyectorNextSlide == resource.data.get('proyectorNextSlide', null)
+        && previous.proyectorNextSong == resource.data.get('proyectorNextSong', null)
+        && previous.proyectorOffset == resource.data.get('proyectorOffset', null)
+        && previous.liveState == resource.data.get('liveState', null)
+        && previous.currentSongId == resource.data.get('currentSongId', null);
     }
 
     function hasProjectionPermissionForRequestedState() {
       let state = request.resource.data.projectorState;
-      return (resource.data.projectorState is map && resource.data.projectorState.contentType == 'bible'
+      let hasCurrentState = ('projectorState' in resource.data) && resource.data.projectorState is map;
+      return (hasCurrentState && resource.data.projectorState.contentType == 'bible'
           && isExactBibleRestore() && hasPermission('bible.project'))
-        || (resource.data.projectorState is map && resource.data.projectorState.contentType == 'canva'
+        || (hasCurrentState && resource.data.projectorState.contentType == 'canva'
           && isExactCanvaRestore() && hasPermission('canva.project'))
         || (state is map && (
           (state.type == 'preaching' && state.contentType == 'bible' && hasPermission('bible.project'))
@@ -228,13 +243,21 @@ service cloud.firestore {
         'proyectorNextSlide', 'proyectorNextSong', 'proyectorOffset', 'liveState', 'currentSongId', 'canvaOutputs', 'mediaOutputs', 'announcementState', 'projectionTargets'];
     }
 
-    function biblePreviousProjectionIsTrusted() {
+    function quickMessageProjectionFields() {
+      return ['projectorState', 'proyectorSlide', 'proyectorMedia', 'proyectorLogo', 'proyectorApagado',
+        'proyectorFondo', 'proyectorFondoMedia', 'proyectorSongId', 'proyectorSlideIndex',
+        'proyectorNextSlide', 'proyectorNextSong', 'proyectorOffset', 'liveState', 'currentSongId', 'canvaOutputs', 'mediaOutputs', 'announcementState', 'projectionTargets', 'quickMessageHistory'];
+    }
+
+    function previousProjectionIsTrusted(contentTypeName) {
+      let hasCurrentState = ('projectorState' in resource.data) && resource.data.projectorState is map;
       return request.resource.data.projectorState.previousProjectionFields is map
         && (
-          (resource.data.projectorState is map && resource.data.projectorState.contentType == 'bible'
+          (hasCurrentState && resource.data.projectorState.get('contentType', '') in ['bible', 'quickMessage']
+            && ('previousProjectionFields' in resource.data.projectorState)
             && request.resource.data.projectorState.previousProjectionFields == resource.data.projectorState.previousProjectionFields)
-          || (resource.data.projectorState is map && resource.data.projectorState.contentType != 'bible'
-            && request.resource.data.projectorState.previousProjectionFields.projectorState == resource.data.projectorState
+          || (
+            request.resource.data.projectorState.previousProjectionFields.projectorState == resource.data.get('projectorState', null)
             && request.resource.data.projectorState.previousProjectionFields.proyectorMedia == resource.data.get('proyectorMedia', null)
             && request.resource.data.projectorState.previousProjectionFields.proyectorSlide == resource.data.get('proyectorSlide', null)
             && request.resource.data.projectorState.previousProjectionFields.proyectorLogo == resource.data.get('proyectorLogo', null)
@@ -249,6 +272,14 @@ service cloud.firestore {
             && request.resource.data.projectorState.previousProjectionFields.liveState == resource.data.get('liveState', null)
             && request.resource.data.projectorState.previousProjectionFields.currentSongId == resource.data.get('currentSongId', null))
         );
+    }
+
+    function biblePreviousProjectionIsTrusted() {
+      return previousProjectionIsTrusted('bible');
+    }
+
+    function quickMessagePreviousProjectionIsTrusted() {
+      return previousProjectionIsTrusted('quickMessage');
     }
 
     function validBibleProjectorState() {
@@ -338,9 +369,11 @@ service cloud.firestore {
     }
 
     function isExactCanvaRestore() {
-      return resource.data.projectorState is map
+      return ('projectorState' in resource.data)
+        && resource.data.projectorState is map
         && resource.data.projectorState.type == 'canva'
         && resource.data.projectorState.contentType == 'canva'
+        && ('previousProjectorState' in resource.data.projectorState)
         && request.resource.data.projectorState == resource.data.projectorState.previousProjectorState
         && onlyEventKeys(['projectorState']);
     }
@@ -691,6 +724,7 @@ service cloud.firestore {
 
     function isCurrentPastorPreachingProjectorState(eventoId) {
       return isAssignedPastorForEventPreaching(eventoId)
+        && ('projectorState' in resource.data)
         && resource.data.projectorState is map
         && resource.data.projectorState.type == 'preaching'
         && resource.data.projectorState.sourceActor == 'pastor'
@@ -775,7 +809,9 @@ service cloud.firestore {
     }
 
     function mediaOutputsOnlyRemove() {
-      let next = request.resource.data.mediaOutputs;
+      let next = ('mediaOutputs' in request.resource.data && request.resource.data.mediaOutputs is map)
+        ? request.resource.data.mediaOutputs
+        : {};
       let previous = ('mediaOutputs' in resource.data && resource.data.mediaOutputs is map)
         ? resource.data.mediaOutputs
         : {};
@@ -787,7 +823,9 @@ service cloud.firestore {
     }
 
     function canvaOutputsOnlyRemove() {
-      let next = request.resource.data.canvaOutputs;
+      let next = ('canvaOutputs' in request.resource.data && request.resource.data.canvaOutputs is map)
+        ? request.resource.data.canvaOutputs
+        : {};
       let previous = ('canvaOutputs' in resource.data && resource.data.canvaOutputs is map)
         ? resource.data.canvaOutputs
         : {};
@@ -912,13 +950,9 @@ service cloud.firestore {
     }
 
     function validInactiveAnnouncementState() {
-      return validAnnouncementState()
+      return request.resource.data.announcementState is map
         && request.resource.data.announcementState.announcementId == ''
-        && request.resource.data.announcementState.currentSlideIndex == 0
-        && request.resource.data.announcementState.currentSlide == null
-        && request.resource.data.announcementState.totalSlides == 0
-        && request.resource.data.announcementState.presentationActive == false
-        && request.resource.data.announcementState.autoAdvance.enabled == false;
+        && request.resource.data.announcementState.presentationActive == false;
     }
 
     function canUpdateEventAnnouncement() {
@@ -938,8 +972,49 @@ service cloud.firestore {
         && validAnnouncementState();
     }
 
+    function isUserConvocatedToEvent() {
+      let prev = ('estadoAsistencia' in resource.data && resource.data.estadoAsistencia is map)
+        ? resource.data.estadoAsistencia
+        : {};
+      return (request.auth.uid in prev)
+        || ('equipo' in resource.data && resource.data.equipo is list && (request.auth.uid in resource.data.equipo));
+    }
+
+    function validParticipantRSVP() {
+      let next = ('estadoAsistencia' in request.resource.data && request.resource.data.estadoAsistencia is map)
+        ? request.resource.data.estadoAsistencia
+        : {};
+      let prev = ('estadoAsistencia' in resource.data && resource.data.estadoAsistencia is map)
+        ? resource.data.estadoAsistencia
+        : {};
+      return signedIn()
+        && isUserConvocatedToEvent()
+        && next is map
+        && request.auth.uid in next
+        && next[request.auth.uid] in ['confirmado', 'rechazado', 'pendiente']
+        && (!('completado' in resource.data) || resource.data.completado == false)
+        && (!('estado' in resource.data) || resource.data.estado != 'cancelado')
+        && (
+          (
+            prev.size() == 0
+            && next.keys().hasOnly([request.auth.uid])
+          )
+          ||
+          (
+            next.keys().removeAll(prev.keys()).hasOnly([request.auth.uid])
+            && prev.keys().removeAll(next.keys()).size() == 0
+            && (!('estadoAsistencia' in resource.data) || next[request.auth.uid] != prev.get(request.auth.uid, null))
+          )
+        );
+    }
+
     function canUpdateEventAsParticipant() {
-      return signedIn() && onlyEventKeys(sharedEventParticipationFields());
+      return signedIn()
+        && onlyEventKeys(sharedEventParticipationFields())
+        && (
+          !changedEventKeys().hasAny(['estadoAsistencia'])
+          || validParticipantRSVP()
+        );
     }
 
     // KADOSH_SONG_PROJECTION_RULES_V1
@@ -949,14 +1024,16 @@ service cloud.firestore {
         && request.resource.data.projectorState.type == 'lyrics'
         && request.resource.data.projectorState.contentType == 'lyrics'
         && request.resource.data.projectorState.media == null
-        && request.resource.data.proyectorMedia == null
+        && request.resource.data.get('proyectorMedia', null) == null
         && onlyEventKeys(projectorEventFields())
         && (
           !changedEventKeys().hasAny(['canvaOutputs'])
+          || !('canvaOutputs' in request.resource.data)
           || (request.resource.data.canvaOutputs is map && canvaOutputsOnlyRemove())
         )
         && (
           !changedEventKeys().hasAny(['mediaOutputs'])
+          || !('mediaOutputs' in request.resource.data)
           || (request.resource.data.mediaOutputs is map && mediaOutputsOnlyRemove())
         )
         && (
@@ -972,17 +1049,19 @@ service cloud.firestore {
         && request.resource.data.projectorState.type == 'preaching'
         && request.resource.data.projectorState.contentType == 'bible'
         && request.resource.data.projectorState.media == null
-        && request.resource.data.proyectorMedia == null
-        && request.resource.data.proyectorFondo == null
-        && request.resource.data.proyectorFondoMedia == null
+        && request.resource.data.get('proyectorMedia', null) == null
+        && request.resource.data.get('proyectorFondo', null) == null
+        && request.resource.data.get('proyectorFondoMedia', null) == null
         && onlyEventKeys(bibleProjectionFields())
         && biblePreviousProjectionIsTrusted()
         && (
           !changedEventKeys().hasAny(['canvaOutputs'])
+          || !('canvaOutputs' in request.resource.data)
           || (request.resource.data.canvaOutputs is map && canvaOutputsOnlyRemove())
         )
         && (
           !changedEventKeys().hasAny(['mediaOutputs'])
+          || !('mediaOutputs' in request.resource.data)
           || (request.resource.data.mediaOutputs is map && mediaOutputsOnlyRemove())
         )
         && (
@@ -995,63 +1074,130 @@ service cloud.firestore {
         );
     }
 
+    function hasQuickMessageProjectionPermission() {
+      let profile = get(userPath(request.auth.uid)).data;
+      let role = profile.rol;
+      return hasUserDoc()
+        && accountStatusAllowsWrites(profile)
+        && (role in ['dueño', 'dueno']
+        || (
+          (hasPermissionOverride(profile, 'multimedia.project')
+            ? permissionOverrideIsEnabled(profile, 'multimedia.project')
+            : hasConfiguredRolePermissionOrLegacy(role, 'multimedia.project'))
+          && (hasPermissionOverride(profile, 'bible.quickProjection')
+            ? permissionOverrideIsEnabled(profile, 'bible.quickProjection')
+            : hasConfiguredRolePermissionOrLegacy(role, 'bible.quickProjection'))
+        ));
+    }
+
+    // KADOSH_QUICK_MESSAGE_PROJECTION_RULES_V1
+    function canUpdateEventQuickMessageProjection() {
+      return hasQuickMessageProjectionPermission()
+        && request.resource.data.projectorState is map
+        && request.resource.data.projectorState.type == 'preaching'
+        && request.resource.data.projectorState.contentType == 'quickMessage'
+        && request.resource.data.projectorState.media == null
+        && request.resource.data.get('proyectorMedia', null) == null
+        && request.resource.data.get('proyectorFondo', null) == null
+        && request.resource.data.get('proyectorFondoMedia', null) == null
+        && onlyEventKeys(quickMessageProjectionFields())
+        && quickMessagePreviousProjectionIsTrusted()
+        && (
+          !changedEventKeys().hasAny(['canvaOutputs'])
+          || !('canvaOutputs' in request.resource.data)
+          || (request.resource.data.canvaOutputs is map && canvaOutputsOnlyRemove())
+        )
+        && (
+          !changedEventKeys().hasAny(['mediaOutputs'])
+          || !('mediaOutputs' in request.resource.data)
+          || (request.resource.data.mediaOutputs is map && mediaOutputsOnlyRemove())
+        )
+        && (
+          !changedEventKeys().hasAny(['announcementState'])
+          || validInactiveAnnouncementState()
+        )
+        && (
+          !changedEventKeys().hasAny(['projectionTargets'])
+          || validProjectionTargetsMap()
+        )
+        && (
+          !changedEventKeys().hasAny(['quickMessageHistory'])
+          || (request.resource.data.quickMessageHistory is list && request.resource.data.quickMessageHistory.size() <= 8)
+        );
+    }
+
+    function canUpdateEventQuickMessageHistory() {
+      return hasQuickMessageProjectionPermission()
+        && onlyEventKeys(['quickMessageHistory'])
+        && request.resource.data.quickMessageHistory is list
+        && request.resource.data.quickMessageHistory.size() <= 8;
+    }
+
     function canUpdateEventProjection(eventoId) {
       let state = request.resource.data.projectorState;
-      return state is map && state.type == 'lyrics' && state.contentType == 'lyrics'
+      return state is map && state.type == 'lyrics' && state.get('contentType', '') == 'lyrics'
         ? canUpdateEventLyricsProjection()
-        : (state is map && state.type == 'preaching' && state.contentType == 'bible'
+        : (state is map && state.type == 'preaching' && state.get('contentType', '') == 'bible'
           ? canUpdateEventBibleProjection()
-          : (state is map && state.type == 'announcement'
-          ? canUpdateEventAnnouncement()
-            : (state is map && 'sourceActor' in state && state.sourceActor == 'pastor'
-              ? canUpdateEventAsPastorProjection(eventoId)
-              : canUpdateEventAsMedia())));
+          : (state is map && state.type == 'preaching' && state.get('contentType', '') == 'quickMessage'
+            ? canUpdateEventQuickMessageProjection()
+            : (state is map && state.type == 'announcement'
+            ? canUpdateEventAnnouncement()
+              : (state is map && 'sourceActor' in state && state.sourceActor == 'pastor'
+                ? canUpdateEventAsPastorProjection(eventoId)
+                : canUpdateEventAsMedia()))));
     }
 
     function canUpdateEvent(eventoId) {
       let changed = changedEventKeys();
-      let projectionChange = changed.hasAny(['projectorState']);
-      let controlChange = changed.hasAny(projectorControlFields());
-      let invalidBibleMediaMutation = !projectionChange
-        && resource.data.projectorState is map
-        && resource.data.projectorState.type == 'preaching'
-        && resource.data.projectorState.contentType == 'bible'
-        && changed.hasAny(['proyectorMedia']);
-      let normalBibleProjection = projectionChange
-        && request.resource.data.projectorState is map
-        && request.resource.data.projectorState.type == 'preaching'
-        && request.resource.data.projectorState.contentType == 'bible'
-        && !(resource.data.projectorState is map
-          && resource.data.projectorState.type == 'blackout');
-      let possibleBibleRestore = projectionChange
-        && resource.data.projectorState is map
-        && resource.data.projectorState.contentType == 'bible'
+      let hasCurrentState = ('projectorState' in resource.data) && resource.data.projectorState is map;
+      let isRestoring = hasCurrentState
+        && ('previousProjectionFields' in resource.data.projectorState)
         && resource.data.projectorState.previousProjectionFields is map
-        && request.resource.data.projectorState
-          == resource.data.projectorState.previousProjectionFields.projectorState;
-      return invalidBibleMediaMutation
-        ? false
-        : (possibleBibleRestore
-        ? (isExactBibleRestore() && hasPermission('bible.project'))
-        : (normalBibleProjection
-        ? canUpdateEventBibleProjection()
-        : (controlChange
-        ? canUpdateProjectorControls()
-        : (projectionChange
-        ? (isExactBlackoutRestore()
-          ? hasPermission('multimedia.controlOutputs')
-          : (request.resource.data.projectorState is map
-          && request.resource.data.projectorState.contentType == 'quickMessage'
-          && !isExactBibleRestore()
+        && request.resource.data.projectorState == resource.data.projectorState.previousProjectionFields.projectorState;
+
+      return changed.hasAny(['projectorState'])
+        ? (
+          isRestoring
+            ? (
+              resource.data.projectorState.get('contentType', '') == 'bible'
+                ? (isExactBibleRestore() && hasPermission('bible.project'))
+                : (resource.data.projectorState.get('contentType', '') == 'quickMessage'
+                  ? (isExactQuickMessageRestore() && hasQuickMessageProjectionPermission())
+                  : (resource.data.projectorState.get('type', '') == 'blackout'
+                    ? (isExactBlackoutRestore() && hasPermission('multimedia.controlOutputs'))
+                    : canUpdateEventProjection(eventoId)))
+            )
+            : (
+              request.resource.data.projectorState is map
+              && request.resource.data.projectorState.type == 'preaching'
+              && request.resource.data.projectorState.get('contentType', '') == 'bible'
+              && !(hasCurrentState && resource.data.projectorState.type == 'blackout')
+              ? canUpdateEventBibleProjection()
+              : (request.resource.data.projectorState is map
+                && request.resource.data.projectorState.type == 'preaching'
+                && request.resource.data.projectorState.get('contentType', '') == 'quickMessage'
+                && !(hasCurrentState && resource.data.projectorState.type == 'blackout')
+                ? canUpdateEventQuickMessageProjection()
+                : canUpdateEventProjection(eventoId))
+            )
+        )
+        : (
+          hasCurrentState
+          && resource.data.projectorState.type == 'preaching'
+          && resource.data.projectorState.get('contentType', '') in ['bible', 'quickMessage']
+          && changed.hasAny(['proyectorMedia'])
           ? false
-          : canUpdateEventProjection(eventoId)))
-        : (canUpdateEventAsAdmin()
-          || canUpdateEventSetlist()
-          || canUpdateEventBibleOutline()
-          || canUpdateEventCanvaOutputs()
-          || canUpdateEventMediaOutputs()
-          || canUpdateEventAsParticipant()
-          || canUpdateEventAsMedia())))));
+          : (changed.hasAny(projectorControlFields())
+            ? canUpdateProjectorControls()
+            : (canUpdateEventAsAdmin()
+              || (changed.hasAny(sharedEventParticipationFields()) && onlyEventKeys(sharedEventParticipationFields()) && canUpdateEventAsParticipant())
+              || canUpdateEventSetlist()
+              || canUpdateEventBibleOutline()
+              || canUpdateEventQuickMessageHistory()
+              || canUpdateEventCanvaOutputs()
+              || canUpdateEventMediaOutputs()
+              || canUpdateEventAsMedia())));
     }
 
     function canUpdateEventAsPastorProjection(eventoId) {
@@ -1066,7 +1212,7 @@ service cloud.firestore {
     function isOwnerBootstrap() {
       return signedIn()
         && 'email' in request.auth.token
-        && request.auth.token.email == 'luistorresdrums2024@gmail.com'
+        && request.auth.token.email.lower() == 'luistorresdrums2024@gmail.com'
         && request.resource.data.rol == 'dueño';
     }
 

@@ -1,12 +1,13 @@
-﻿import React, { useState, useEffect, useRef, useMemo } from 'react';
+﻿import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { useParams, useNavigate, useLocation } from 'react-router-dom';
-import { doc, getDoc, updateDoc, collection, addDoc, getDocs } from 'firebase/firestore';
+import { doc, getDoc, getDocFromServer, onSnapshot, updateDoc, collection, addDoc, getDocs } from 'firebase/firestore';
 import { db } from '../../config/firebase';
-import { Calendar, Music, Users, ArrowLeft, Play, Mic2, Tag, FileText, Info, Printer, MessageSquare, Send, Trash2, Clock, CheckCircle2, XCircle, Clock4, Presentation, Monitor, AlertCircle, Pause, SkipBack, SkipForward, PlayCircle, X, ChevronDown, ListMusic, SlidersHorizontal, Volume2, VolumeX, Cake, Edit3, Radio } from 'lucide-react';
+import { Calendar, Music, Users, ArrowLeft, Play, Mic2, Tag, FileText, Info, Printer, MessageSquare, Send, Trash2, Clock, CheckCircle2, XCircle, Clock4, Presentation, Monitor, AlertCircle, Pause, SkipBack, SkipForward, PlayCircle, X, ChevronDown, ListMusic, SlidersHorizontal, Volume2, VolumeX, Cake, Edit3, Radio, RefreshCw } from 'lucide-react';
 import { calcularOffsetSemitonos, transponerNota, traducirAcorde } from '../../utils/musicCore';
 import { parsearCancion } from '../../utils/songParser';
 import { getEventChoirsForSong, getEventSingerForSong, getSingerTone, getSongBaseKey } from '../../utils/songAssignments';
 import { getEventSetlistItems, getEventSongIds } from '../../utils/setlistUtils';
+import { useFeedback } from '../ui/FeedbackProvider';
 
 const readMusicianLocal = (key, fallback) => {
   if (typeof window === 'undefined') return fallback;
@@ -34,6 +35,15 @@ const SetlistViewer = ({ user }) => {
   const navigate = useNavigate();
   const location = useLocation();
   const returnTo = location.state?.returnTo || '/eventos';
+  const feedback = useFeedback();
+  const showToast = (message, type = 'error') => {
+    if (feedback && typeof feedback.notify === 'function') {
+      feedback.notify(message, { type });
+    } else {
+      console.warn(`[${type}] ${message}`);
+    }
+  };
+  const [loadError, setLoadError] = useState(null);
   const ensayoQueryRequested = new URLSearchParams(location.search).get('modo') === 'ensayo';
   const [evento, setEvento] = useState(null);
   const [canciones, setCanciones] = useState([]);
@@ -42,6 +52,7 @@ const SetlistViewer = ({ user }) => {
   const [comentario, setComentario] = useState('');
   const [isSubmittingComment, setIsSubmittingComment] = useState(false);
   const [commentToDelete, setCommentToDelete] = useState(null);
+  const [isSubmittingRSVP, setIsSubmittingRSVP] = useState(false);
 
   // Estados para Reproductor Modo Ensayo (Mini Spotify)
   const [showEnsayoPlayer, setShowEnsayoPlayer] = useState(false);
@@ -76,58 +87,183 @@ const SetlistViewer = ({ user }) => {
     setShowControladorMenu(false);
   };
 
-  useEffect(() => {
-    const fetchData = async () => {
+  const handleRetry = useCallback(async () => {
+    setLoading(true);
+    setLoadError(null);
+    try {
+      let snap = null;
       try {
-        const eventoSnap = await getDoc(doc(db, 'eventos', id));
-        if (!eventoSnap.exists()) {
-          navigate(returnTo);
+        snap = await getDocFromServer(doc(db, 'eventos', id));
+      } catch (serverErr) {
+        console.warn('Reintento getDocFromServer en SetlistViewer:', serverErr);
+        if (serverErr.code === 'permission-denied') {
+          setLoadError('Permiso denegado: Tu usuario no tiene autorización en Firebase para ver este setlist.');
+          setLoading(false);
+          return;
+        } else if (serverErr.code === 'unavailable') {
+          setLoadError('Servidor no disponible: Revisa tu conexión a internet.');
+          setLoading(false);
           return;
         }
-        const eventoData = eventoSnap.data();
+      }
+
+      if (!snap || !snap.exists()) {
+        try {
+          snap = await getDoc(doc(db, 'eventos', id));
+        } catch {}
+      }
+
+      if (snap && snap.exists()) {
+        const eventoData = { id: snap.id, ...snap.data() };
         setEvento(eventoData);
+        setLoadError(null);
+      } else {
+        setEvento(null);
+        setLoadError('El evento solicitado no fue encontrado en el servidor.');
+      }
+    } catch (err) {
+      console.error('Error en reintento manual:', err);
+      setLoadError(err.message || 'Error al revalidar con el servidor.');
+    } finally {
+      setLoading(false);
+    }
+  }, [id]);
 
-        const songIds = getEventSongIds(eventoData);
-        const uniqueSongIds = [...new Set(songIds)];
-        
-        if (uniqueSongIds.length > 0) {
-            const cancionesPromises = uniqueSongIds.map(songId => getDoc(doc(db, 'canciones', songId)));
-            const cancionesSnaps = await Promise.all(cancionesPromises);
-            setCanciones(cancionesSnaps.map(snap => ({ id: snap.id, ...snap.data() })));
+  useEffect(() => {
+    const cleanId = String(id || '').trim();
+    if (!cleanId) {
+      const msg = 'El identificador del evento no es válido.';
+      setLoadError(msg);
+      showToast(msg, 'error');
+      setLoading(false);
+      return undefined;
+    }
+
+    setLoading(true);
+    setLoadError(null);
+
+    const unsub = onSnapshot(
+      doc(db, 'eventos', cleanId),
+      async (snap) => {
+        const fromCache = Boolean(snap.metadata?.fromCache);
+        if (snap.exists()) {
+          const eventoData = { id: snap.id, ...snap.data() };
+          setEvento(eventoData);
+          setLoadError(null);
+          setLoading(false);
+
+          const songIds = getEventSongIds(eventoData);
+          const uniqueSongIds = [...new Set(songIds)];
+
+          if (uniqueSongIds.length > 0) {
+            try {
+              const cancionesPromises = uniqueSongIds.map(async (songId) => {
+                try {
+                  let sSnap = await getDoc(doc(db, 'canciones', songId));
+                  if (!sSnap.exists()) {
+                    try {
+                      sSnap = await getDocFromServer(doc(db, 'canciones', songId));
+                    } catch {}
+                  }
+                  return sSnap.exists() ? { id: sSnap.id, ...sSnap.data() } : { id: songId, titulo: 'Canción no disponible' };
+                } catch (err) {
+                  console.warn(`Error al cargar canción ${songId}:`, err);
+                  return { id: songId, titulo: 'Error al cargar canción' };
+                }
+              });
+              const cancionesSnaps = await Promise.all(cancionesPromises);
+              setCanciones(cancionesSnaps.filter(Boolean));
+            } catch (cancionesErr) {
+              console.warn('Error cargando canciones:', cancionesErr);
+            }
+          } else {
+            setCanciones([]);
+          }
+
+          const responsibleIds = [
+            ...Object.values(eventoData.responsables || {}),
+            eventoData.predicadorId || eventoData.responsables?.Predicacion || eventoData.predicadorAsignado
+          ].filter(Boolean);
+          const equipoBase = Array.isArray(eventoData.equipo) ? eventoData.equipo : [];
+          const equipoLookupItems = [
+            ...equipoBase,
+            ...responsibleIds
+              .filter(uid => !equipoBase.some(item => (typeof item === 'string' ? item : item.id) === uid))
+              .map(uid => ({ id: uid, rol: 'Responsable' }))
+          ];
+
+          if (equipoLookupItems.length > 0) {
+            try {
+              const equipoPromises = equipoLookupItems.map(async (item) => {
+                const userId = typeof item === 'string' ? item : item.id;
+                try {
+                  const uSnap = await getDoc(doc(db, 'usuarios', userId));
+                  return { id: uSnap.id, ...uSnap.data() };
+                } catch {
+                  return { id: userId, nombre: userId };
+                }
+              });
+              const equipoSnaps = await Promise.all(equipoPromises);
+              setEquipo(equipoSnaps.map((snapUser, index) => {
+                const item = equipoLookupItems[index];
+                const rolAsignado = typeof item === 'string' ? null : item.rol;
+                return { ...snapUser, rolAsignado };
+              }));
+            } catch (equipoErr) {
+              console.warn('Error cargando equipo:', equipoErr);
+            }
+          }
+        } else {
+          if (fromCache) {
+            console.log('Esperando respuesta del servidor para:', cleanId);
+            getDocFromServer(doc(db, 'eventos', id))
+              .then(serverSnap => {
+                if (serverSnap.exists()) {
+                  setEvento({ id: serverSnap.id, ...serverSnap.data() });
+                  setLoadError(null);
+                  setLoading(false);
+                } else {
+                  setEvento(null);
+                  const msg = 'El evento solicitado no fue encontrado en el servidor.';
+          setLoadError(msg);
+          showToast(msg, 'error');
+          setLoading(false);
+                }
+              })
+              .catch(serverErr => {
+                console.warn('Reintento getDocFromServer en SetlistViewer:', serverErr);
+                if (serverErr.code === 'permission-denied') {
+                  setLoadError('Permiso denegado: Tu usuario no tiene autorización en Firebase para ver este setlist.');
+                } else if (serverErr.code === 'unavailable') {
+                  setLoadError('Servidor no disponible: Revisa tu conexión a internet.');
+                } else {
+                  setLoadError(`Error al consultar servidor: ${serverErr.message}`);
+                }
+                setLoading(false);
+              });
+          } else {
+            setEvento(null);
+            setLoadError('El evento solicitado no fue encontrado en el servidor.');
+            setLoading(false);
+          }
         }
-
-        const responsibleIds = [
-          ...Object.values(eventoData.responsables || {}),
-          eventoData.predicadorId || eventoData.responsables?.Predicacion || eventoData.predicadorAsignado
-        ].filter(Boolean);
-        const equipoBase = Array.isArray(eventoData.equipo) ? eventoData.equipo : [];
-        const equipoLookupItems = [
-          ...equipoBase,
-          ...responsibleIds
-            .filter(uid => !equipoBase.some(item => (typeof item === 'string' ? item : item.id) === uid))
-            .map(uid => ({ id: uid, rol: 'Responsable' }))
-        ];
-
-        if (equipoLookupItems.length > 0) {
-          const equipoPromises = equipoLookupItems.map(item => {
-            const userId = typeof item === 'string' ? item : item.id;
-            return getDoc(doc(db, 'usuarios', userId));
-          });
-          const equipoSnaps = await Promise.all(equipoPromises);
-          setEquipo(equipoSnaps.map((snap, index) => {
-            const item = equipoLookupItems[index];
-            const rolAsignado = typeof item === 'string' ? null : item.rol;
-            return { id: snap.id, ...snap.data(), rolAsignado };
-          }));
+      },
+      (error) => {
+        console.error('Error de suscripción Firestore en SetlistViewer:', error);
+        setEvento(null);
+        if (error.code === 'permission-denied') {
+          setLoadError('Permiso denegado: Tu usuario no tiene autorización en Firebase para ver este setlist.');
+        } else if (error.code === 'unavailable') {
+          setLoadError('Servidor no disponible: Revisa tu conexión a internet.');
+        } else {
+          setLoadError(`Error de Firestore: ${error.message}`);
         }
-      } catch (error) {
-        console.error("Error cargando setlist:", error);
-      } finally {
         setLoading(false);
       }
-    };
-    fetchData();
-  }, [id, navigate, returnTo]);
+    );
+
+    return () => unsub();
+  }, [id]);
 
   // Bloquear el scroll del fondo cuando el Ensayo está abierto
   useEffect(() => {
@@ -272,39 +408,86 @@ const SetlistViewer = ({ user }) => {
   const calcularOffset = calcularOffsetSemitonos;
 
   const responderRSVP = async (respuesta) => {
+    if (isSubmittingRSVP) return;
+    setIsSubmittingRSVP(true);
+    let guardadoExitoso = false;
+
     try {
       await updateDoc(doc(db, 'eventos', id), { [`estadoAsistencia.${user.uid}`]: respuesta });
-      setEvento(prev => ({ ...prev, estadoAsistencia: { ...prev.estadoAsistencia, [user.uid]: respuesta } }));
-      
-      let sugerenciaMsg = '';
-      if (respuesta === 'rechazado') {
-        const miAsignacion = equipo.find(u => u.id === user.uid);
-        const miRol = miAsignacion?.rolAsignado || (user.instrumentos && user.instrumentos[0]);
-
-        if (miRol) {
-          const usuariosSnap = await getDocs(collection(db, 'usuarios'));
-          const disponibles = [];
-          usuariosSnap.forEach(usuarioDoc => {
-            const u = usuarioDoc.data();
-            if (usuarioDoc.id !== user.uid && !u.sinAcceso && u.instrumentos?.includes(miRol)) {
-              const yaConvocado = equipo.some(eq => eq.id === usuarioDoc.id);
-              if (!yaConvocado) disponibles.push(u.nombre.split(' ')[0]);
-            }
-          });
-          if (disponibles.length > 0) sugerenciaMsg = `\n💡 Tienes a ${disponibles.join(', ')} disponible(s) en ${miRol}.`;
-          else sugerenciaMsg = `\n⚠️ No hay otros musicos registrados en ${miRol}.`;
+      setEvento(prev => ({
+        ...prev,
+        estadoAsistencia: {
+          ...(prev?.estadoAsistencia || {}),
+          [user.uid]: respuesta
         }
-      }
+      }));
+      guardadoExitoso = true;
+      showToast(
+        respuesta === 'confirmado' ? '¡Asistencia confirmada!' : 'Has indicado que no podrás asistir.',
+        'success'
+      );
+    } catch (error) {
+      console.error('Error al guardar respuesta RSVP:', error);
+      showToast('No se pudo guardar tu respuesta. Comprueba tu conexión e intenta de nuevo.', 'error');
+      setIsSubmittingRSVP(false);
+      return;
+    }
 
-      await addDoc(collection(db, 'notificaciones'), {
-        titulo: 'Respuesta de Convocatoria',
-        mensaje: `${user.nombre} ha ${respuesta === 'confirmado' ? 'confirmado âœ…' : 'rechazado ❌'} su asistencia.${sugerenciaMsg}`,
-        destinatarios: ['admin', 'dueño'],
-        emisorId: user.uid,
-        url: `/setlist/${id}`,
-        fechaCreacion: new Date().toISOString()
+    if (guardadoExitoso) {
+      try {
+        let sugerenciaMsg = '';
+        if (respuesta === 'rechazado') {
+          const miAsignacion = equipo.find(u => u.id === user.uid);
+          const miRol = miAsignacion?.rolAsignado || (user.instrumentos && user.instrumentos[0]);
+
+          if (miRol) {
+            const usuariosSnap = await getDocs(collection(db, 'usuarios'));
+            const disponibles = [];
+            usuariosSnap.forEach(usuarioDoc => {
+              const u = usuarioDoc.data();
+              if (usuarioDoc.id !== user.uid && !u.sinAcceso && u.instrumentos?.includes(miRol)) {
+                const yaConvocado = equipo.some(eq => eq.id === usuarioDoc.id);
+                if (!yaConvocado) disponibles.push(u.nombre.split(' ')[0]);
+              }
+            });
+            if (disponibles.length > 0) sugerenciaMsg = `\n💡 Tienes a ${disponibles.join(', ')} disponible(s) en ${miRol}.`;
+            else sugerenciaMsg = `\n⚠️ No hay otros músicos registrados en ${miRol}.`;
+          }
+        }
+
+        await addDoc(collection(db, 'notificaciones'), {
+          titulo: 'Respuesta de Convocatoria',
+          mensaje: `${user.nombre} ha ${respuesta === 'confirmado' ? 'confirmado ✅' : 'rechazado ❌'} su asistencia.${sugerenciaMsg}`,
+          destinatarios: ['admin', 'dueño'],
+          emisorId: user.uid,
+          url: `/setlist/${id}`,
+          fechaCreacion: new Date().toISOString()
+        });
+      } catch (notifErr) {
+        console.warn('Error enviando notificación tras guardar respuesta de RSVP:', notifErr);
+      } finally {
+        setIsSubmittingRSVP(false);
+      }
+    }
+  };
+
+  const handleCambiarRespuesta = async (nuevaRespuesta) => {
+    if (isSubmittingRSVP) return;
+    const accionTexto = nuevaRespuesta === 'confirmado' ? 'confirmar tu asistencia' : 'indicar que no podrás asistir';
+    let confirmed = false;
+    if (feedback && typeof feedback.confirm === 'function') {
+      confirmed = await feedback.confirm({
+        title: '¿Cambiar tu respuesta?',
+        message: `¿Estás seguro de que deseas ${accionTexto} a este evento?`,
+        confirmLabel: 'Sí, cambiar',
+        cancelLabel: 'Cancelar',
+        variant: nuevaRespuesta === 'rechazado' ? 'danger' : 'default'
       });
-    } catch (error) { console.error(error); }
+    } else {
+      confirmed = window.confirm(`¿Estás seguro de que deseas ${accionTexto}?`);
+    }
+    if (!confirmed) return;
+    await responderRSVP(nuevaRespuesta);
   };
 
   const stopEnsayoAll = () => {
@@ -393,7 +576,42 @@ const SetlistViewer = ({ user }) => {
     : '';
   const ensayoSeccionesParsed = currentEnsayoSong ? parsearCancion(currentEnsayoSong.letraRaw) : [];
 
-  if (loading) return <div className="flex justify-center items-center h-64 text-zinc-500 font-bold animate-pulse">Cargando Setlist...</div>;
+  if (loading) {
+    return (
+      <div className="flex flex-col justify-center items-center h-64 text-zinc-500 font-bold animate-pulse gap-3">
+        <Clock className="animate-spin text-rose-500" size={28} />
+        <span>Cargando Setlist...</span>
+      </div>
+    );
+  }
+
+  if (!evento) {
+    return (
+      <div className="max-w-xl mx-auto my-12 p-8 rounded-3xl border border-white/10 bg-zinc-900/60 backdrop-blur-md text-center shadow-xl">
+        <AlertCircle size={44} className="mx-auto text-amber-400 mb-4" />
+        <h2 className="text-xl font-black text-white mb-2">Setlist no disponible</h2>
+        <p className="text-sm text-zinc-400 mb-6 leading-relaxed">
+          {loadError || 'No se pudo cargar la información del evento o el setlist solicitado.'}
+        </p>
+        <div className="flex flex-wrap justify-center gap-3">
+          <button
+            type="button"
+            onClick={handleRetry}
+            className="kp-button-primary px-5 py-2.5 rounded-xl text-sm font-bold flex items-center gap-2 shadow-sm"
+          >
+            <RefreshCw size={16} /> Reintentar
+          </button>
+          <button
+            type="button"
+            onClick={() => navigate(returnTo)}
+            className="kp-button-secondary px-5 py-2.5 rounded-xl text-sm font-bold flex items-center gap-2"
+          >
+            <ArrowLeft size={16} /> Volver a Eventos
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <>
@@ -405,17 +623,17 @@ const SetlistViewer = ({ user }) => {
             <Calendar size={28} />
           </div>
           <div>
-            <h1 className="text-3xl font-black text-zinc-900 dark:text-white tracking-tight">{evento.titulo}</h1>
+            <h1 className="text-3xl font-black text-zinc-900 dark:text-white tracking-tight">{evento?.titulo || 'Sin título'}</h1>
             <div className="flex flex-wrap items-center gap-3 mt-2">
               <span className="text-zinc-600 dark:text-zinc-300 text-sm font-bold capitalize flex items-center gap-1 bg-zinc-100 dark:bg-zinc-800 px-2 py-1 rounded-lg">
-                <Clock size={14} /> Evento: {new Date(evento.fecha).toLocaleDateString('es-ES', { weekday: 'short', day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit' })}
+                <Clock size={14} /> Evento: {evento?.fecha ? new Date(evento.fecha).toLocaleDateString('es-ES', { weekday: 'short', day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit' }) : 'Fecha no definida'}
               </span>
-              {evento.fechaEnsayo && (
+              {evento?.fechaEnsayo && (
                 <span className="text-emerald-700 dark:text-emerald-400 text-sm font-bold capitalize flex items-center gap-1 bg-emerald-50 dark:bg-emerald-500/10 border border-emerald-100 dark:border-emerald-500/20 px-2 py-1 rounded-lg">
                   <Clock size={14} /> Ensayo: {new Date(evento.fechaEnsayo).toLocaleDateString('es-ES', { weekday: 'short', day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit' })}
                 </span>
               )}
-              {evento.tipoEvento && (
+              {evento?.tipoEvento && (
                 <span className="text-violet-600 dark:text-violet-400 text-sm font-bold flex items-center gap-1 bg-violet-50 dark:bg-violet-500/10 border border-violet-100 dark:border-violet-500/20 px-2 py-1 rounded-lg"><Tag size={14}/> {evento.tipoEvento}</span>
               )}
             </div>
@@ -471,6 +689,113 @@ const SetlistViewer = ({ user }) => {
           </button>
         </div>
       </header>
+
+      {/* Tarjeta de Convocatoria y Asistencia para el músico convocado */}
+      {(() => {
+        const isUserConvocated = Boolean(
+          user?.uid && (
+            evento?.estadoAsistencia?.[user.uid] !== undefined ||
+            (Array.isArray(evento?.equipo) && evento.equipo.some(item => (typeof item === 'string' ? item === user.uid : item?.id === user.uid)))
+          )
+        );
+        if (!isUserConvocated) return null;
+
+        const miEstado = evento?.estadoAsistencia?.[user?.uid] || 'pendiente';
+        const isEventActive = !evento?.completado && evento?.estado !== 'cancelado';
+
+        return (
+          <section className="mb-8 rounded-3xl border border-zinc-200 dark:border-white/10 bg-white/80 dark:bg-zinc-950/60 backdrop-blur-md p-4 sm:p-5 shadow-sm transition-all">
+            <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
+              <div className="flex items-center gap-3">
+                <div className={`p-3 rounded-2xl flex items-center justify-center ${
+                  miEstado === 'confirmado'
+                    ? 'bg-emerald-100 text-emerald-600 dark:bg-emerald-500/20 dark:text-emerald-400'
+                    : miEstado === 'rechazado'
+                    ? 'bg-rose-100 text-rose-600 dark:bg-rose-500/20 dark:text-rose-400'
+                    : 'bg-amber-100 text-amber-600 dark:bg-amber-500/20 dark:text-amber-400 animate-pulse'
+                }`}>
+                  {miEstado === 'confirmado' ? (
+                    <CheckCircle2 size={24} />
+                  ) : miEstado === 'rechazado' ? (
+                    <XCircle size={24} />
+                  ) : (
+                    <AlertCircle size={24} />
+                  )}
+                </div>
+                <div>
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs font-black uppercase tracking-wider text-zinc-400 dark:text-zinc-500">Tu Participación</span>
+                    <span className={`px-2 py-0.5 rounded-full text-[11px] font-black uppercase tracking-wider ${
+                      miEstado === 'confirmado'
+                        ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-800'
+                        : miEstado === 'rechazado'
+                        ? 'bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-300 border border-rose-300 dark:border-rose-800'
+                        : 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300 border border-amber-300 dark:border-amber-800'
+                    }`}>
+                      {miEstado === 'confirmado' ? 'Confirmado' : miEstado === 'rechazado' ? 'No asistiré' : 'Pendiente de respuesta'}
+                    </span>
+                  </div>
+                  <p className="text-sm font-semibold text-zinc-700 dark:text-zinc-300 mt-0.5">
+                    {miEstado === 'confirmado'
+                      ? 'Confirmaste tu asistencia a este evento. ¡Contamos contigo!'
+                      : miEstado === 'rechazado'
+                      ? 'Has indicado que no podrás asistir a este evento.'
+                      : 'Fuiste convocado a este evento. Por favor confirma si podrás asistir.'}
+                  </p>
+                </div>
+              </div>
+
+              {/* Botones de acción y rectificación */}
+              {isEventActive && (
+                <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto mt-2 sm:mt-0">
+                  {miEstado === 'pendiente' ? (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => responderRSVP('rechazado')}
+                        disabled={isSubmittingRSVP}
+                        className="flex-1 sm:flex-none min-h-[44px] px-4 py-2.5 bg-zinc-100 dark:bg-zinc-800 hover:bg-rose-50 dark:hover:bg-rose-500/10 hover:text-rose-600 dark:hover:text-rose-400 text-zinc-700 dark:text-zinc-300 rounded-xl font-bold text-sm flex items-center justify-center gap-2 transition-all active:scale-95 disabled:opacity-50 disabled:pointer-events-none"
+                      >
+                        {isSubmittingRSVP ? <Clock className="animate-spin" size={16} /> : <XCircle size={16} />}
+                        No podré asistir
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => responderRSVP('confirmado')}
+                        disabled={isSubmittingRSVP}
+                        className="flex-1 sm:flex-none min-h-[44px] px-4 py-2.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl font-bold text-sm flex items-center justify-center gap-2 transition-all active:scale-95 shadow-md shadow-emerald-600/20 disabled:opacity-50 disabled:pointer-events-none"
+                      >
+                        {isSubmittingRSVP ? <Clock className="animate-spin" size={16} /> : <CheckCircle2 size={16} />}
+                        Sí, confirmo asistencia
+                      </button>
+                    </>
+                  ) : miEstado === 'confirmado' ? (
+                    <button
+                      type="button"
+                      onClick={() => handleCambiarRespuesta('rechazado')}
+                      disabled={isSubmittingRSVP}
+                      className="w-full sm:w-auto min-h-[44px] px-4 py-2.5 bg-zinc-100 dark:bg-zinc-800/80 hover:bg-rose-50 dark:hover:bg-rose-950/40 hover:text-rose-600 dark:hover:text-rose-400 text-zinc-600 dark:text-zinc-300 border border-zinc-200 dark:border-zinc-700 rounded-xl font-bold text-sm flex items-center justify-center gap-2 transition-all active:scale-95 disabled:opacity-50 disabled:pointer-events-none"
+                    >
+                      {isSubmittingRSVP ? <Clock className="animate-spin" size={16} /> : <XCircle size={16} />}
+                      Cambiar a: No podré asistir
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => handleCambiarRespuesta('confirmado')}
+                      disabled={isSubmittingRSVP}
+                      className="w-full sm:w-auto min-h-[44px] px-4 py-2.5 bg-zinc-100 dark:bg-zinc-800/80 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 hover:text-emerald-600 dark:hover:text-emerald-400 text-zinc-600 dark:text-zinc-300 border border-zinc-200 dark:border-zinc-700 rounded-xl font-bold text-sm flex items-center justify-center gap-2 transition-all active:scale-95 disabled:opacity-50 disabled:pointer-events-none"
+                    >
+                      {isSubmittingRSVP ? <Clock className="animate-spin" size={16} /> : <CheckCircle2 size={16} />}
+                      Cambiar a: Sí, confirmo asistencia
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          </section>
+        );
+      })()}
 
       {(responsibleNames.length > 0 || ensayoSummary.total > 0) && (
         <section className="mb-8 rounded-3xl border border-white/10 bg-zinc-950/45 p-4 md:p-5">
@@ -836,7 +1161,7 @@ const SetlistViewer = ({ user }) => {
   )}
 
   {/* Modal de RSVP Automático si el usuario está pendiente */}
-  {evento?.estadoAsistencia?.[user?.uid] === 'pendiente' && (
+  {evento?.estadoAsistencia?.[user?.uid] === 'pendiente' && !evento?.completado && evento?.estado !== 'cancelado' && (
     <div className="fixed inset-0 z-[110] bg-black/60 backdrop-blur-sm flex items-center justify-center p-4 animate-in fade-in print:hidden">
       <div className="bg-white dark:bg-zinc-900 p-8 rounded-3xl shadow-2xl max-w-md w-full mx-4 animate-in zoom-in-95 text-center border border-zinc-200 dark:border-zinc-800">
         <div className="w-16 h-16 bg-amber-100 text-amber-500 rounded-full flex items-center justify-center mx-auto mb-4"><AlertCircle size={32}/></div>
@@ -844,11 +1169,23 @@ const SetlistViewer = ({ user }) => {
         <p className="text-zinc-500 text-sm mb-8 font-medium">Fuiste agregado al equipo para este evento. Por favor, confirma tu asistencia para que el líder sepa que cuenta contigo.</p>
         
         <div className="flex flex-col gap-3">
-          <button onClick={() => responderRSVP('confirmado')} className="w-full py-3.5 bg-green-500 hover:bg-green-600 text-white rounded-xl font-black text-sm flex items-center justify-center gap-2 transition-colors active:scale-95 shadow-md shadow-green-200">
-            <CheckCircle2 size={18} /> Sí, confirmo asistencia
+          <button
+            type="button"
+            onClick={() => responderRSVP('confirmado')}
+            disabled={isSubmittingRSVP}
+            className="w-full min-h-[48px] py-3.5 bg-green-500 hover:bg-green-600 text-white rounded-xl font-black text-sm flex items-center justify-center gap-2 transition-colors active:scale-95 shadow-md shadow-green-200 disabled:opacity-50 disabled:pointer-events-none"
+          >
+            {isSubmittingRSVP ? <Clock className="animate-spin" size={18} /> : <CheckCircle2 size={18} />}
+            {isSubmittingRSVP ? 'Guardando respuesta...' : 'Sí, confirmo asistencia'}
           </button>
-            <button onClick={() => responderRSVP('rechazado')} className="w-full py-3.5 bg-zinc-100 dark:bg-zinc-800 hover:bg-red-50 dark:hover:bg-red-500/10 hover:text-red-600 dark:hover:text-red-400 text-zinc-600 dark:text-zinc-300 rounded-xl font-bold text-sm flex items-center justify-center gap-2 transition-colors active:scale-95">
-            <XCircle size={18} /> No podré asistir
+          <button
+            type="button"
+            onClick={() => responderRSVP('rechazado')}
+            disabled={isSubmittingRSVP}
+            className="w-full min-h-[48px] py-3.5 bg-zinc-100 dark:bg-zinc-800 hover:bg-red-50 dark:hover:bg-red-500/10 hover:text-red-600 dark:hover:text-red-400 text-zinc-600 dark:text-zinc-300 rounded-xl font-bold text-sm flex items-center justify-center gap-2 transition-colors active:scale-95 disabled:opacity-50 disabled:pointer-events-none"
+          >
+            {isSubmittingRSVP ? <Clock className="animate-spin" size={18} /> : <XCircle size={18} />}
+            {isSubmittingRSVP ? 'Guardando respuesta...' : 'No podré asistir'}
           </button>
         </div>
       </div>

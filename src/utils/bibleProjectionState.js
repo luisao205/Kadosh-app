@@ -1,5 +1,5 @@
 const cloneValue = (value) => {
-  if (value == null) return value;
+  if (value === undefined || value === null) return null;
   return JSON.parse(JSON.stringify(value));
 };
 
@@ -36,14 +36,14 @@ export const isValidPreviousProjectionFields = (snapshot) => (
 
 export const capturePreviousProjectionFields = (eventData = {}) => {
   const currentState = eventData?.projectorState;
-  if (currentState?.contentType === 'bible'
+  if ((currentState?.contentType === 'bible' || currentState?.contentType === 'quickMessage')
     && isValidPreviousProjectionFields(currentState.previousProjectionFields)) {
     return cloneValue(currentState.previousProjectionFields);
   }
 
-  const snapshot = { projectorState: cloneValue(currentState) };
+  const snapshot = { projectorState: currentState ? cloneValue(currentState) : null };
   BIBLE_RESTORABLE_FIELDS.forEach((field) => {
-    snapshot[field] = Object.prototype.hasOwnProperty.call(eventData, field)
+    snapshot[field] = (Object.prototype.hasOwnProperty.call(eventData, field) && eventData[field] !== undefined)
       ? cloneValue(eventData[field])
       : null;
   });

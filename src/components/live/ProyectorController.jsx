@@ -1,7 +1,7 @@
 ﻿import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { useParams, useNavigate, useLocation } from 'react-router-dom';
 import { createPortal } from 'react-dom';
-import { doc, getDoc, getDocs, setDoc, onSnapshot, query, collection, where, orderBy, limit, updateDoc, deleteDoc, deleteField, runTransaction, serverTimestamp } from 'firebase/firestore';
+import { doc, getDoc, getDocFromServer, getDocs, setDoc, onSnapshot, query, collection, where, orderBy, limit, updateDoc, deleteDoc, deleteField, runTransaction, serverTimestamp } from 'firebase/firestore';
 import { httpsCallable } from 'firebase/functions';
 import { db, functions } from '../../config/firebase';
 import { getSectionKey, getSectionPages, parsearCancion } from '../../utils/songParser';
@@ -32,9 +32,20 @@ import { assertBibleOutlineSize, buildBibleOutlineUpdate, createBibleOutlineItem
 import { buildCanonicalBibleProjectorState, buildStoppedBibleProjectionPayload, capturePreviousProjectionFields, isMatchingBibleProjection } from '../../utils/bibleProjectionState';
 import { getPreachingBiblePreview, normalizePreachingBiblePreviewIndex } from '../../utils/preachingProjectionState';
 import { hasPermission } from '../../utils/permissions';
-import { createQuickMessage, isMatchingQuickMessageProjection } from '../../utils/quickMessageProjectionState';
+import { buildStoppedQuickMessageProjectionPayload, createQuickMessage, isMatchingQuickMessageProjection } from '../../utils/quickMessageProjectionState';
 import { clearQuickMessageProjection as requestQuickMessageClear, projectQuickMessage as requestQuickMessageProjection, updateQuickMessageHistory as requestQuickMessageHistoryUpdate } from '../../utils/quickMessageFunctions';
 import QuickMessagePanel from './QuickMessagePanel';
+
+const isFirestorePermissionError = (error) => {
+  const code = String(error?.code || '').toLowerCase();
+  const message = String(error?.message || '').toLowerCase();
+  return code.includes('permission-denied')
+    || code.includes('permission_denied')
+    || message.includes('permission-denied')
+    || message.includes('permission_denied')
+    || message.includes('missing or insufficient permissions')
+    || message.includes('insufficient permissions');
+};
 
 
 const extractCanvaUrlCandidate = (value) => {
@@ -208,7 +219,7 @@ const ProyectorController = ({ user }) => {
     return window.localStorage.getItem('controller.preacherPanelOpen') === 'true';
   });
 
-  const canQuickProject = hasPermission(user, 'bible.quickProjection');
+  const canQuickProject = hasPermission(user, 'multimedia.project') && hasPermission(user, 'bible.quickProjection');
   const canViewCanva = hasPermission(user, 'canva.view');
   const canCreateCanva = hasPermission(user, 'canva.create');
   const canEditCanva = hasPermission(user, 'canva.edit');
@@ -1378,7 +1389,14 @@ const ProyectorController = ({ user }) => {
 
     const fetchEvent = async () => {
       try {
-        const eventoSnap = await getDoc(doc(db, 'eventos', eventoId));
+        let eventoSnap = await getDoc(doc(db, 'eventos', eventoId));
+        if (!eventoSnap.exists() && eventoId !== 'global') {
+          try {
+            eventoSnap = await getDocFromServer(doc(db, 'eventos', eventoId));
+          } catch (serverErr) {
+            console.warn('Reintento getDocFromServer en ProyectorController:', serverErr);
+          }
+        }
         if (eventoSnap.exists()) {
           const evData = eventoSnap.data();
           
@@ -2251,13 +2269,126 @@ const ProyectorController = ({ user }) => {
     }
     try {
       rememberUndoSnapshot();
-      const result = await enqueueProjectionWrite(() => requestQuickMessageProjection({
-        eventoId,
-        presentationType: message.presentationType,
-        segments: message.segments,
-        historyEntryId,
-        targets: safeContentTargets
-      }));
+      const now = Date.now();
+      const projectionActionId = `quick-${now}-${globalThis.crypto?.randomUUID?.() || Math.random().toString(36).slice(2)}`;
+
+      const result = await enqueueProjectionWrite(async () => {
+        try {
+          return await runTransaction(db, async (transaction) => {
+            const eventRef = doc(db, 'eventos', eventoId);
+            const eventSnapshot = await transaction.get(eventRef);
+            if (!eventSnapshot.exists()) throw new Error('El evento ya no esta disponible.');
+            const currentEventData = eventSnapshot.data() || {};
+            const previousProjectionFields = capturePreviousProjectionFields(currentEventData);
+            const nextCanvaOutputs = { ...(currentEventData.canvaOutputs || {}) };
+            const nextMediaOutputs = { ...(currentEventData.mediaOutputs || {}) };
+            ['projector', 'singers', 'musicians'].forEach((targetId) => {
+              if (!safeContentTargets[targetId]) return;
+              delete nextCanvaOutputs[targetId];
+              delete nextMediaOutputs[targetId];
+            });
+            const actorName = user?.nombre || user?.email || 'Multimedia';
+            const actorRole = user?.rol || user?.role || '';
+            const existingHistory = Array.isArray(currentEventData.quickMessageHistory) ? currentEventData.quickMessageHistory : [];
+            const historyEntry = {
+              id: historyEntryId || projectionActionId,
+              presentationType: message.presentationType,
+              segments: message.segments,
+              content: message.content,
+              updatedAt: now
+            };
+            const nextHistory = [
+              historyEntry,
+              ...existingHistory.filter((item) => item?.id !== historyEntry.id && item?.content !== historyEntry.content)
+            ].slice(0, 8);
+
+            const projectorState = {
+              type: 'preaching',
+              contentType: 'quickMessage',
+              preachingType: 'quickMessage',
+              presentationType: message.presentationType,
+              title: message.content.slice(0, 120),
+              content: message.content,
+              segments: message.segments,
+              alignment: 'center',
+              media: null,
+              background: null,
+              backgroundMedia: null,
+              previousProjectorState: null,
+              previousProjectionFields,
+              sourceActor: 'multimedia',
+              actorUid: user?.uid || null,
+              actorName,
+              actorRole,
+              updatedBy: actorName,
+              updatedAt: now,
+              projectionVersion: now,
+              projectionActionId
+            };
+
+            transaction.update(eventRef, {
+              canvaOutputs: nextCanvaOutputs,
+              mediaOutputs: nextMediaOutputs,
+              projectionTargets: safeContentTargets,
+              announcementState: buildInactiveAnnouncementState(),
+              projectorState,
+              proyectorSlide: null,
+              proyectorMedia: null,
+              proyectorLogo: false,
+              proyectorApagado: false,
+              proyectorFondo: null,
+              proyectorFondoMedia: null,
+              proyectorSongId: null,
+              proyectorSlideIndex: -1,
+              proyectorNextSlide: null,
+              proyectorNextSong: null,
+              liveState: {
+                activeContentType: 'quickMessage',
+                contentTitle: message.content.slice(0, 120),
+                updatedBy: actorName,
+                updatedAt: now
+              },
+              currentSongId: null,
+              quickMessageHistory: nextHistory
+            });
+
+            return {
+              ok: true,
+              projectionActionId,
+              historyEntry,
+              history: nextHistory
+            };
+          });
+        } catch (directError) {
+          if (isFirestorePermissionError(directError)) {
+            console.error('Permiso denegado en transaccion directa de punto:', directError);
+            throw directError;
+          }
+          try {
+            const checkSnap = await getDoc(doc(db, 'eventos', eventoId));
+            if (checkSnap.exists() && checkSnap.data()?.projectorState?.projectionActionId === projectionActionId) {
+              console.log('La transaccion directa se confirmo en el servidor a pesar de la desconexion del cliente. Omitiendo fallback.');
+              return {
+                ok: true,
+                projectionActionId,
+                historyEntry,
+                history: checkSnap.data()?.quickMessageHistory || []
+              };
+            }
+          } catch (checkError) {
+            console.warn('No se pudo verificar estado del evento tras error de transaccion:', checkError);
+          }
+          console.warn('Transaccion directa de punto fallo por red o contencion, intentando fallback callable:', directError);
+          return await requestQuickMessageProjection({
+            eventoId,
+            presentationType: message.presentationType,
+            segments: message.segments,
+            historyEntryId,
+            targets: safeContentTargets
+          });
+        }
+      });
+
       notify('Punto del mensaje proyectado.', { type: 'success' });
       return result;
     } catch (error) {
@@ -2270,7 +2401,22 @@ const ProyectorController = ({ user }) => {
   const updateQuickMessageHistory = async ({ operation, entryId = null }) => {
     if (!canQuickProject) return null;
     try {
-      return await requestQuickMessageHistoryUpdate({ eventoId, operation, entryId });
+      const currentHistory = Array.isArray(evento?.quickMessageHistory) ? evento.quickMessageHistory : [];
+      const nextHistory = operation === 'clear'
+        ? []
+        : currentHistory.filter((item) => item?.id !== entryId);
+
+      try {
+        await updateDoc(doc(db, 'eventos', eventoId), { quickMessageHistory: nextHistory });
+        return { ok: true, history: nextHistory };
+      } catch (directHistoryError) {
+        if (isFirestorePermissionError(directHistoryError)) {
+          console.error('Permiso denegado actualizando historial de puntos:', directHistoryError);
+          throw directHistoryError;
+        }
+        console.warn('Update directo de historial fallo por red o contencion, usando fallback callable:', directHistoryError);
+        return await requestQuickMessageHistoryUpdate({ eventoId, operation, entryId });
+      }
     } catch (error) {
       console.error('Error actualizando historial de puntos:', error);
       notify('No se pudo actualizar el historial de puntos.', { type: 'error' });
@@ -2282,7 +2428,50 @@ const ProyectorController = ({ user }) => {
     const projectionActionId = evento?.projectorState?.projectionActionId;
     if (!isMatchingQuickMessageProjection(evento?.projectorState, projectionActionId)) return;
     try {
-      await enqueueProjectionWrite(() => requestQuickMessageClear({ eventoId, projectionActionId }));
+      await enqueueProjectionWrite(async () => {
+        try {
+          const outcome = await runTransaction(db, async (transaction) => {
+            const eventRef = doc(db, 'eventos', eventoId);
+            const eventSnapshot = await transaction.get(eventRef);
+            if (!eventSnapshot.exists()) return 'NOT_FOUND';
+            const currentData = eventSnapshot.data() || {};
+            const currentState = currentData?.projectorState;
+            if (!isMatchingQuickMessageProjection(currentState, projectionActionId)) {
+              return 'ALREADY_CLEARED';
+            }
+            const previous = currentState?.previousProjectionFields;
+            if (!previous || typeof previous !== 'object') return 'NO_PREVIOUS';
+            const stoppedPayload = buildStoppedQuickMessageProjectionPayload({
+              previousProjectionFields: previous,
+              liveState: createInactiveSongLiveState({
+                contentType: 'none',
+                contentTitle: 'Sin contenido activo',
+                updatedBy: user?.nombre || user?.email || 'Multimedia'
+              })
+            });
+            transaction.update(eventRef, stoppedPayload);
+            return 'RESTORED';
+          });
+          if (outcome === 'RESTORED' || outcome === 'ALREADY_CLEARED') return;
+        } catch (directClearError) {
+          if (isFirestorePermissionError(directClearError)) {
+            console.error('Permiso denegado al retirar punto:', directClearError);
+            throw directClearError;
+          }
+          try {
+            const checkSnap = await getDoc(doc(db, 'eventos', eventoId));
+            const current = checkSnap.data()?.projectorState;
+            if (!checkSnap.exists() || !isMatchingQuickMessageProjection(current, projectionActionId)) {
+              console.log('El punto ya no esta activo en el servidor (fue retirado o reemplazado). Omitiendo fallback.');
+              return;
+            }
+          } catch (checkError) {
+            console.warn('No se pudo verificar estado tras fallo en clear:', checkError);
+          }
+          console.warn('Clear directo de punto fallo por red o contencion, usando fallback callable:', directClearError);
+          await requestQuickMessageClear({ eventoId, projectionActionId });
+        }
+      });
       notify('Punto del mensaje retirado.', { type: 'success' });
     } catch (error) {
       console.error('Error limpiando punto rapido:', error);

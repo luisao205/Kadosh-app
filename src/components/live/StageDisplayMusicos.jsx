@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { doc, onSnapshot, getDoc, setDoc } from 'firebase/firestore';
 import { db } from '../../config/firebase';
@@ -39,18 +39,25 @@ const writeLocalSetting = (key, value) => {
   }
 };
 
-const StageDisplayMusicos = ({ eventoIdOverride, defaultViewMode = 'musico', storageScope = 'stageDisplay', user }) => {
+const StageDisplayMusicos = ({
+  eventoIdOverride,
+  defaultViewMode = 'musico',
+  storageScope = 'stageDisplay',
+  user,
+  initialEvento = null,
+  initialSong = null
+}) => {
   const { eventoId: routeEventoId } = useParams();
   const eventoId = eventoIdOverride || routeEventoId;
   const navigate = useNavigate();
 
-  const [evento, setEvento] = useState(null);
-  const [liveState, setLiveState] = useState(null);
-  const [songId, setSongId] = useState(null);
-  const [songData, setSongData] = useState(null);
-  const [eventSongs, setEventSongs] = useState([]);
-  const [slide, setSlide] = useState(null);
-  const [nextSlide, setNextSlide] = useState(null);
+  const [evento, setEvento] = useState(() => initialEvento);
+  const [liveState, setLiveState] = useState(() => initialEvento?.liveState || null);
+  const [songId, setSongId] = useState(() => initialSong?.id || initialEvento?.proyectorSongId || null);
+  const [songData, setSongData] = useState(() => initialSong || null);
+  const [eventSongs, setEventSongs] = useState(() => (initialSong ? [initialSong] : []));
+  const [slide, setSlide] = useState(() => initialEvento?.proyectorSlide || null);
+  const [nextSlide, setNextSlide] = useState(() => initialEvento?.proyectorNextSlide || null);
   const [media, setMedia] = useState(null);
   const [alerta, setAlerta] = useState(null);
   const [nextSong, setNextSong] = useState(null);
@@ -61,13 +68,14 @@ const StageDisplayMusicos = ({ eventoIdOverride, defaultViewMode = 'musico', sto
   const [hora, setHora] = useState(new Date());
   const [previewOpacity, setPreviewOpacity] = useState(0.8);
   const [showConfig, setShowConfig] = useState(false);
-  const [secciones, setSecciones] = useState([]);
+  const [secciones, setSecciones] = useState(() => (initialSong?.letraRaw ? parsearCancion(initialSong.letraRaw) : []));
   const [manualMode, setManualMode] = useState(false);
-  const [currentIndex, setCurrentIndex] = useState(-1);
+  const [currentIndex, setCurrentIndex] = useState(() => initialEvento?.proyectorSlideIndex ?? -1);
   const [showDirectorPanel, setShowDirectorPanel] = useState(false);
   const [stageMsg, setStageMsg] = useState('');
   const [stageTarget, setStageTarget] = useState('all');
   const [stagePriority, setStagePriority] = useState('normal');
+  const touchStartYRef = useRef(0);
   const [viewport, setViewport] = useState(() => ({
     width: typeof window === 'undefined' ? 1024 : window.innerWidth,
     height: typeof window === 'undefined' ? 768 : window.innerHeight
@@ -118,18 +126,22 @@ const StageDisplayMusicos = ({ eventoIdOverride, defaultViewMode = 'musico', sto
     }
 
     const fetchFullSong = async () => {
-      const cachedSong = eventSongs.find(song => song.id === songId);
-      if (cachedSong) {
-        setSongData(cachedSong);
-        setSecciones(parsearCancion(cachedSong.letraRaw || ''));
-        return;
-      }
+      try {
+        const cachedSong = eventSongs.find(song => song.id === songId);
+        if (cachedSong) {
+          setSongData(cachedSong);
+          setSecciones(parsearCancion(cachedSong.letraRaw || ''));
+          return;
+        }
 
-      const songSnap = await getDoc(doc(db, 'canciones', songId));
-      if (songSnap.exists()) {
-        const data = { id: songSnap.id, ...songSnap.data() };
-        setSongData(data);
-        setSecciones(parsearCancion(data.letraRaw || ''));
+        const songSnap = await getDoc(doc(db, 'canciones', songId));
+        if (songSnap.exists()) {
+          const data = { id: songSnap.id, ...songSnap.data() };
+          setSongData(data);
+          setSecciones(parsearCancion(data.letraRaw || ''));
+        }
+      } catch (err) {
+        console.warn('Error al sincronizar canción en retorno:', err);
       }
     };
 
@@ -190,10 +202,14 @@ const StageDisplayMusicos = ({ eventoIdOverride, defaultViewMode = 'musico', sto
     }
 
     const fetchEventSongs = async () => {
-      const uniqueIds = [...new Set(eventSongIds)];
-      const snaps = await Promise.all(uniqueIds.map(id => getDoc(doc(db, 'canciones', id))));
-      if (cancelled) return;
-      setEventSongs(snaps.filter(snap => snap.exists()).map(snap => ({ id: snap.id, ...snap.data() })));
+      try {
+        const uniqueIds = [...new Set(eventSongIds)];
+        const snaps = await Promise.all(uniqueIds.map(id => getDoc(doc(db, 'canciones', id))));
+        if (cancelled) return;
+        setEventSongs(snaps.filter(snap => snap.exists()).map(snap => ({ id: snap.id, ...snap.data() })));
+      } catch (err) {
+        console.warn('Error al sincronizar canciones del evento:', err);
+      }
     };
 
     fetchEventSongs();
@@ -228,24 +244,162 @@ const StageDisplayMusicos = ({ eventoIdOverride, defaultViewMode = 'musico', sto
   const prepareText = nextSlide
     ? (nextSlide.texto.trim() === '' ? `${nextSlide.titulo || 'Instrumental'} (Toda la banda)` : nextSlide.texto.split('\n').map(line => line.trim()).filter(Boolean)[0] || nextSlide.titulo || '---')
     : nextSong || '---';
-  const fitCurrentSection = !manualMode && displayedSongIsLive && currentIndex >= 0 && currentIndex < secciones.length;
-  const displayedSections = fitCurrentSection
-    ? [{ sec: secciones[currentIndex], idx: currentIndex }]
-    : secciones.map((sec, idx) => ({ sec, idx }));
-  const activeSectionContentKey = fitCurrentSection ? JSON.stringify(secciones[currentIndex]) : '';
+  // FASE 2: Renderizar siempre todas las secciones para permitir exploracion libre y scroll
+  const displayedSections = useMemo(
+    () => secciones.map((sec, idx) => ({ sec, idx })),
+    [secciones]
+  );
 
+  // useFitReturnContent se deshabilita para el scroll de multiples secciones, preservando lectura optima
   useFitReturnContent({
     containerRef: musicAreaRef,
     contentRef: musicContentRef,
-    enabled: fitCurrentSection,
+    enabled: false,
     minScale: isMobileLandscape ? 0.78 : 0.72,
-    dependencies: [songId, currentIndex, activeSectionContentKey, fontScale, shouldShowChords, isSingerMode, offset, formato, notacion, isMobileLandscape]
+    dependencies: [songId, currentIndex, fontScale, shouldShowChords, isSingerMode, offset, formato, notacion, isMobileLandscape]
   });
+
+  // FASE 2: Anticipacion musical inteligente de la siguiente seccion (prioriza proyectorNextSlide autoritativo)
+  const nextSectionChordsInfo = useMemo(() => {
+    let targetSection = null;
+    let nextTitle = nextSlide?.titulo || '';
+
+    if (nextSlide) {
+      if (nextSlide.sectionIndex !== null && nextSlide.sectionIndex !== undefined && secciones[nextSlide.sectionIndex]) {
+        targetSection = secciones[nextSlide.sectionIndex];
+        nextTitle = targetSection.titulo || nextSlide.titulo;
+      } else if (nextSlide.sectionId) {
+        targetSection = secciones.find(s => s.id === nextSlide.sectionId) || null;
+      } else if (nextSlide.titulo) {
+        targetSection = secciones.find(s => s.titulo && s.titulo.toLowerCase().trim() === nextSlide.titulo.toLowerCase().trim()) || null;
+      }
+
+      if (!targetSection && nextSlide.lineas) {
+        try {
+          const parsedLines = JSON.parse(nextSlide.lineas);
+          if (Array.isArray(parsedLines)) {
+            targetSection = { titulo: nextSlide.titulo, lineas: parsedLines };
+          }
+        } catch {
+          // ignore malformed lineas
+        }
+      }
+    }
+
+    if (!targetSection && currentIndex >= 0 && currentIndex + 1 < secciones.length) {
+      targetSection = secciones[currentIndex + 1];
+      if (!nextTitle) nextTitle = targetSection.titulo;
+    }
+
+    let isNextSong = false;
+    if (!targetSection && nextSong) {
+      const nextSongObj = eventSongs.find(s => (s.titulo && s.titulo.toLowerCase().trim() === nextSong.toLowerCase().trim()) || s.id === nextSong);
+      if (nextSongObj?.letraRaw) {
+        const nextSongSections = parsearCancion(nextSongObj.letraRaw);
+        if (nextSongSections.length > 0) {
+          targetSection = nextSongSections[0];
+          nextTitle = `${nextSongObj.titulo} (1ª sec)`;
+          isNextSong = true;
+        }
+      }
+    }
+
+    if (!targetSection) {
+      return {
+        title: nextTitle || nextSectionTitle,
+        chords: [],
+        firstChord: null,
+        chordSequence: '',
+        hasChords: false
+      };
+    }
+
+    const rawChords = [];
+    const lines = targetSection.items?.length
+      ? targetSection.items.filter(item => item.type === 'lyrics').map(item => item.line)
+      : targetSection.lineas || [];
+
+    lines.forEach(line => {
+      line.forEach(palabra => {
+        palabra.forEach(silaba => {
+          if (silaba.acorde && silaba.acorde.trim()) {
+            rawChords.push(silaba.acorde.trim());
+          }
+        });
+      });
+    });
+
+    if (rawChords.length === 0) {
+      return {
+        title: nextTitle || targetSection.titulo || '--',
+        chords: [],
+        firstChord: null,
+        chordSequence: '',
+        hasChords: false
+      };
+    }
+
+    const dedupChords = [];
+    rawChords.forEach(c => {
+      if (dedupChords.length === 0 || dedupChords[dedupChords.length - 1] !== c) {
+        dedupChords.push(c);
+      }
+    });
+
+    const activeOffset = isNextSong ? 0 : offset;
+    const formattedChords = dedupChords.map(c => traducirAcorde(transponerNota(c, activeOffset), formato, notacion));
+    const firstChord = formattedChords[0] || null;
+    const sequence = formattedChords.slice(0, 4).join(' · ');
+
+    return {
+      title: nextTitle || targetSection.titulo || '--',
+      chords: formattedChords,
+      firstChord,
+      chordSequence: sequence,
+      hasChords: true,
+      capo: songData?.capo ? `Capo ${songData.capo}` : null
+    };
+  }, [nextSlide, currentIndex, secciones, nextSong, eventSongs, offset, formato, notacion, songData?.capo, nextSectionTitle]);
+
+  // FASE 2: Deteccion de desplazamiento manual deliberado (gestos tactiles y rueda)
+  const handleTouchStart = (e) => {
+    if (e.touches && e.touches[0]) {
+      touchStartYRef.current = e.touches[0].clientY;
+    }
+  };
+
+  const handleTouchMove = (e) => {
+    if (manualMode) return;
+    if (e.touches && e.touches[0]) {
+      const deltaY = Math.abs(e.touches[0].clientY - touchStartYRef.current);
+      if (deltaY > 12) {
+        setManualMode(true);
+      }
+    }
+  };
+
+  const handleWheel = (e) => {
+    if (manualMode) return;
+    if (Math.abs(e.deltaY) > 8) {
+      setManualMode(true);
+    }
+  };
 
   const returnToLive = () => {
     setManualMode(false);
-    if (liveSongId) setSongId(liveSongId);
-    setCurrentIndex(liveState?.activeSectionIndex ?? -1);
+    if (liveSongId && liveSongId !== songId) {
+      setSongId(liveSongId);
+    }
+    const liveIdx = liveState?.activeSectionIndex ?? -1;
+    setCurrentIndex(liveIdx);
+    if (liveIdx !== -1) {
+      requestAnimationFrame(() => {
+        const element = document.getElementById(`section-${liveIdx}`);
+        if (element) {
+          element.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        }
+      });
+    }
   };
 
   const selectManualSong = (id) => {
@@ -311,17 +465,24 @@ const StageDisplayMusicos = ({ eventoIdOverride, defaultViewMode = 'musico', sto
       <div className="absolute inset-0 bg-[linear-gradient(rgba(255,255,255,0.025)_1px,transparent_1px),linear-gradient(90deg,rgba(255,255,255,0.025)_1px,transparent_1px)] bg-[size:88px_88px] pointer-events-none" />
 
       {manualMode && (
-        <div className="relative z-[60] shrink-0 border-b border-amber-300/30 bg-amber-500 text-zinc-950 px-3 py-2 sm:px-5">
-          <div className="mx-auto flex w-full max-w-7xl flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-            <div className="flex min-w-0 items-start gap-2">
-              <Link2Off size={19} className="mt-0.5 shrink-0" />
+        <div className="relative z-[60] shrink-0 border-b border-amber-300/30 bg-amber-500 text-zinc-950 px-3 py-1.5 sm:py-2 sm:px-5">
+          <div className="mx-auto flex w-full max-w-7xl flex-row items-center justify-between gap-2">
+            <div className="flex min-w-0 items-center gap-2">
+              <Link2Off size={18} className="shrink-0" />
               <div className="min-w-0">
-                <p className="text-xs font-black uppercase tracking-wide">Modo manual</p>
-                <p className="truncate text-sm font-bold">La cancion en vivo cambio a: {liveSongTitle}</p>
+                <p className="text-[10px] sm:text-xs font-black uppercase tracking-wide leading-none">Modo manual</p>
+                <p className="truncate text-xs sm:text-sm font-bold mt-0.5">
+                  {displayedSongIsLive ? `En vivo: ${activeSectionTitle}` : `En vivo: ${liveSongTitle} · ${activeSectionTitle}`}
+                </p>
               </div>
             </div>
-            <button onClick={returnToLive} className="inline-flex shrink-0 items-center justify-center gap-2 rounded-xl bg-zinc-950 px-4 py-2 text-xs font-black uppercase text-white active:scale-95">
-              <Link2 size={16} /> Volver al vivo
+            <button
+              type="button"
+              onClick={returnToLive}
+              className="inline-flex shrink-0 items-center justify-center gap-1.5 sm:gap-2 rounded-xl bg-zinc-950 px-3 py-1.5 sm:px-4 sm:py-2 text-[11px] sm:text-xs font-black uppercase text-white active:scale-95 shadow-md hover:bg-zinc-900 transition-colors cursor-pointer"
+              title="Volver a la canción y sección activa en vivo"
+            >
+              <Link2 size={15} /> Volver al vivo
             </button>
           </div>
         </div>
@@ -380,22 +541,63 @@ const StageDisplayMusicos = ({ eventoIdOverride, defaultViewMode = 'musico', sto
           </div>
         </div>
 
-        <div className={`mx-auto grid w-full max-w-7xl grid-cols-4 gap-2 px-3 sm:px-5 lg:px-8 ${isMobileLandscape ? 'gap-1 px-2 pb-px' : 'pb-2 lg:pb-4'}`}>
-          <div className={`rounded-xl border border-zinc-800 bg-zinc-900/70 px-3 ${isMobileLandscape ? 'rounded-lg px-1.5 py-px' : 'py-2'}`}>
-            <p className={`${isMobileLandscape ? 'text-[7px] leading-none tracking-[0.08em]' : 'text-[9px] tracking-widest'} font-black uppercase text-zinc-500`}>Tono</p>
-            <p className={`truncate font-black text-yellow-300 ${isMobileLandscape ? 'mt-0.5 text-xs leading-none' : 'text-base lg:text-2xl'}`}>{toneInfo || '--'}</p>
+        <div className={`mx-auto grid w-full max-w-7xl grid-cols-4 gap-1.5 sm:gap-2 px-2.5 sm:px-5 lg:px-8 ${isMobileLandscape ? 'gap-1 px-2 pb-px' : 'pb-2 lg:pb-4'}`}>
+          <div className={`min-w-0 overflow-hidden rounded-xl border border-zinc-800 bg-zinc-900/70 px-2 sm:px-3 ${isMobileLandscape ? 'rounded-lg px-1.5 py-px' : 'py-1.5 sm:py-2'}`}>
+            <p className={`${isMobileLandscape ? 'text-[7px] leading-none tracking-[0.08em]' : 'text-[8px] sm:text-[9px] tracking-wider sm:tracking-widest'} font-black uppercase text-zinc-500 truncate`}>Tono</p>
+            <p className={`truncate font-black text-yellow-300 ${isMobileLandscape ? 'mt-0.5 text-xs leading-none' : 'text-sm sm:text-base lg:text-2xl'}`}>{toneInfo || '--'}</p>
           </div>
-          <div className={`rounded-xl border border-zinc-800 bg-zinc-900/70 px-3 ${isMobileLandscape ? 'rounded-lg px-1.5 py-px' : 'py-2'}`}>
-            <p className={`${isMobileLandscape ? 'text-[7px] leading-none tracking-[0.08em]' : 'text-[9px] tracking-widest'} font-black uppercase text-zinc-500`}>Actual</p>
-            <p className={`truncate font-black text-blue-300 ${isMobileLandscape ? 'mt-0.5 text-xs leading-none' : 'text-sm lg:text-xl'}`}>{activeSectionTitle}</p>
+          <div className={`min-w-0 overflow-hidden rounded-xl border border-zinc-800 bg-zinc-900/70 px-2 sm:px-3 ${isMobileLandscape ? 'rounded-lg px-1.5 py-px' : 'py-1.5 sm:py-2'}`}>
+            <p className={`${isMobileLandscape ? 'text-[7px] leading-none tracking-[0.08em]' : 'text-[8px] sm:text-[9px] tracking-wider sm:tracking-widest'} font-black uppercase text-zinc-500 truncate`}>Actual</p>
+            <p className={`truncate font-black text-blue-300 ${isMobileLandscape ? 'mt-0.5 text-xs leading-none' : 'text-xs sm:text-sm lg:text-xl'}`}>{activeSectionTitle}</p>
           </div>
-          <div className={`rounded-xl border border-zinc-800 bg-zinc-900/70 px-3 ${isMobileLandscape ? 'rounded-lg px-1.5 py-px' : 'py-2'}`}>
-            <p className={`${isMobileLandscape ? 'text-[7px] leading-none tracking-[0.08em]' : 'text-[9px] tracking-widest'} font-black uppercase text-zinc-500`}>Siguiente</p>
-            <p className={`truncate font-black text-emerald-300 ${isMobileLandscape ? 'mt-0.5 text-xs leading-none' : 'text-sm lg:text-xl'}`}>{nextSectionTitle}</p>
+          <div className={`min-w-0 overflow-hidden rounded-xl border border-zinc-800 bg-zinc-900/70 px-2 sm:px-3 ${isMobileLandscape ? 'rounded-lg px-1.5 py-px' : 'py-1.5 sm:py-2'}`}>
+            {/* Header: en escritorio muestra badge a la derecha; en móvil portrait sólo el label para evitar invasión */}
+            <div className="flex items-center justify-between gap-1 min-w-0">
+              <p className={`${isMobileLandscape ? 'text-[7px] leading-none tracking-[0.08em]' : 'text-[8px] sm:text-[9px] tracking-wider sm:tracking-widest'} font-black uppercase text-zinc-500 truncate`}>
+                Siguiente
+              </p>
+              {shouldShowChords && nextSectionChordsInfo.hasChords && nextSectionChordsInfo.firstChord && (
+                <span className={`hidden sm:inline-block font-mono font-black text-yellow-300 bg-yellow-500/10 border border-yellow-500/20 px-1.5 rounded shrink-0 ${isMobileLandscape ? 'text-[8px]' : 'text-[10px]'}`}>
+                  ▶ {nextSectionChordsInfo.firstChord}
+                </span>
+              )}
+            </div>
+
+            {/* Título de la sección siguiente */}
+            <p className={`truncate font-black text-emerald-300 ${isMobileLandscape ? 'mt-0.5 text-xs leading-none' : 'text-xs sm:text-sm lg:text-xl leading-tight'}`}>
+              {nextSectionChordsInfo.title}
+            </p>
+
+            {/* En móvil portrait: reorganización vertical mostrando badge inicial y progresión adaptada */}
+            {shouldShowChords && nextSectionChordsInfo.hasChords && (
+              <div className="sm:hidden flex items-center gap-1 min-w-0 mt-0.5">
+                {nextSectionChordsInfo.firstChord && (
+                  <span className="font-mono text-[8.5px] font-black text-yellow-300 bg-yellow-500/10 border border-yellow-500/20 px-1 py-0.5 rounded shrink-0 leading-none">
+                    ▶ {nextSectionChordsInfo.firstChord}
+                  </span>
+                )}
+                {nextSectionChordsInfo.chordSequence && (
+                  <span className="truncate font-mono text-[8px] font-bold text-yellow-300/80 leading-none">
+                    ({nextSectionChordsInfo.chordSequence})
+                  </span>
+                )}
+              </div>
+            )}
+
+            {/* En escritorio (>= sm): progresión completa debajo del título */}
+            {shouldShowChords && nextSectionChordsInfo.hasChords && nextSectionChordsInfo.chordSequence && (
+              <p className={`hidden sm:block truncate font-mono font-bold text-yellow-300/80 ${isMobileLandscape ? 'text-[7px] leading-tight' : 'text-[11px] sm:text-xs mt-0.5'}`}>
+                ({nextSectionChordsInfo.chordSequence})
+              </p>
+            )}
           </div>
-          <div className={`rounded-xl border border-zinc-800 bg-zinc-900/70 px-3 py-2 ${isMobileLandscape ? 'rounded-lg px-1.5 py-px' : ''}`}>
-            <p className={`${isMobileLandscape ? 'text-[7px] leading-none tracking-[0.08em]' : 'text-[9px] tracking-widest'} font-black uppercase text-zinc-500`}>Actualizado por</p>
-            <p className={`truncate font-black text-zinc-300 ${isMobileLandscape ? 'mt-0.5 text-xs leading-none' : 'text-sm'}`}>{liveState?.updatedBy || 'Multimedia'}</p>
+          <div className={`min-w-0 overflow-hidden rounded-xl border border-zinc-800 bg-zinc-900/70 px-2 sm:px-3 ${isMobileLandscape ? 'rounded-lg px-1.5 py-px' : 'py-1.5 sm:py-2'}`}>
+            <p className={`${isMobileLandscape ? 'text-[7px] leading-none tracking-[0.08em]' : 'text-[8px] sm:text-[9px] tracking-wider sm:tracking-widest'} font-black uppercase text-zinc-500 truncate`}>
+              Actualizado por
+            </p>
+            <p className={`truncate font-black text-zinc-300 ${isMobileLandscape ? 'mt-0.5 text-xs leading-none' : 'text-xs sm:text-sm'}`}>
+              {liveState?.updatedBy || 'Multimedia'}
+            </p>
           </div>
         </div>
 
@@ -440,31 +642,37 @@ const StageDisplayMusicos = ({ eventoIdOverride, defaultViewMode = 'musico', sto
         </div>
       )}
 
-      <main ref={musicAreaRef} className={`relative z-0 min-h-0 flex-1 overflow-y-auto overflow-x-hidden scroll-pb-6 px-2 sm:px-5 lg:px-8 [&::-webkit-scrollbar]:hidden ${isMobileLandscape ? 'py-0.5' : 'pb-6 pt-3 lg:pb-8 lg:pt-7'}`}>
+      <main
+        ref={musicAreaRef}
+        onTouchStart={handleTouchStart}
+        onTouchMove={handleTouchMove}
+        onWheel={handleWheel}
+        className={`relative z-0 min-h-0 flex-1 overflow-y-auto overflow-x-hidden scroll-pb-6 px-2 sm:px-5 lg:px-8 [&::-webkit-scrollbar]:hidden [scrollbar-width:none] [-ms-overflow-style:none] ${isMobileLandscape ? 'py-0.5' : 'pb-6 pt-3 lg:pb-8 lg:pt-7'}`}
+      >
         {showLogo ? (
           <div className="flex h-full items-center justify-center text-center">
             <span className="text-2xl font-black italic text-zinc-700 sm:text-5xl">Logo Kadosh en pantalla</span>
           </div>
         ) : secciones.length > 0 ? (
-          <div ref={musicContentRef} className={`mx-auto flex w-full max-w-7xl flex-col ${fitCurrentSection ? (isMobileLandscape ? 'gap-0 pb-0' : 'gap-2 pb-2') : (isMobileLandscape ? 'gap-2 pb-2' : 'gap-7 pb-8 landscape:gap-4 lg:gap-10')}`}>
+          <div ref={musicContentRef} className={`mx-auto flex w-full max-w-7xl flex-col ${isMobileLandscape ? 'gap-2 pb-2' : 'gap-5 pb-8 sm:gap-7 sm:pb-12'}`}>
             {displayedSections.map(({ sec, idx }) => {
               const isActive = currentIndex === idx && displayedSongIsLive;
               return (
                 <section
                   key={`${sec.titulo}-${idx}`}
                   id={`section-${idx}`}
-                  className={`rounded-2xl border px-3 transition-all duration-300 sm:px-6 lg:px-9 ${fitCurrentSection ? (isMobileLandscape ? 'py-1' : 'py-2 sm:py-3 lg:py-4') : (isMobileLandscape ? 'py-2' : 'py-4 sm:py-6 lg:py-8')} ${isActive ? 'border-blue-400 bg-blue-500/12 shadow-[0_0_45px_rgba(59,130,246,0.2)]' : 'border-white/0 bg-transparent opacity-85'}`}
+                  className={`rounded-2xl border px-3 transition-all duration-300 sm:px-6 lg:px-9 ${isMobileLandscape ? 'py-2' : 'py-3 sm:py-5 lg:py-6'} ${isActive ? 'border-blue-400 bg-blue-500/12 shadow-[0_0_45px_rgba(59,130,246,0.2)]' : 'border-white/5 bg-zinc-900/40 opacity-85'}`}
                 >
-                  <div className={`flex items-center justify-between gap-3 ${fitCurrentSection ? (isMobileLandscape ? 'mb-1' : 'mb-1.5') : (isMobileLandscape ? 'mb-2' : 'mb-4')}`}>
+                  <div className={`flex items-center justify-between gap-3 ${isMobileLandscape ? 'mb-2' : 'mb-3 sm:mb-4'}`}>
                     <span className={`inline-flex rounded-lg px-3 py-1 font-black uppercase tracking-widest ${isMobileLandscape ? 'text-[9px]' : 'text-[10px] sm:text-xs'} ${isActive ? 'bg-blue-500 text-white' : 'bg-zinc-800 text-zinc-500'}`}>
                       {sec.titulo}
                     </span>
                     {isActive && <span className="hidden text-[10px] font-black uppercase tracking-widest text-blue-200 sm:inline">En vivo</span>}
                   </div>
 
-                  <div className={`flex flex-col ${fitCurrentSection ? (isMobileLandscape ? 'gap-1' : 'gap-1.5 sm:gap-2') : (isMobileLandscape ? 'gap-2' : isSingerMode ? 'gap-3 sm:gap-4' : 'gap-4 sm:gap-6')}`}>
+                  <div className={`flex flex-col ${isMobileLandscape ? 'gap-2' : isSingerMode ? 'gap-3 sm:gap-4' : 'gap-4 sm:gap-6'}`}>
                     {(sec.items?.length ? sec.items : sec.lineas.map(line => ({ type: 'lyrics', line }))).map((item, idxL) => item.type === 'cue' ? (
-                      <div key={idxL} className={`mx-auto inline-flex max-w-full items-center justify-center rounded-2xl border text-center font-black uppercase tracking-wide ${fitCurrentSection && isMobileLandscape ? 'px-3 py-1' : 'px-4 py-2'} ${isSingerMode ? 'border-violet-300/50 bg-violet-500/25 text-violet-100' : 'border-violet-400/30 bg-violet-500/15 text-violet-200'}`} style={{ fontSize: `calc(${isSingerMode ? 'clamp(1rem, 3.4vmin, 2.1rem)' : 'clamp(0.82rem, 2.4vmin, 1.35rem)'} * ${fontScale} * var(--return-content-scale, 1))` }}>
+                      <div key={idxL} className={`mx-auto inline-flex max-w-full items-center justify-center rounded-2xl border text-center font-black uppercase tracking-wide ${isMobileLandscape ? 'px-3 py-1' : 'px-4 py-2'} ${isSingerMode ? 'border-violet-300/50 bg-violet-500/25 text-violet-100' : 'border-violet-400/30 bg-violet-500/15 text-violet-200'}`} style={{ fontSize: `calc(${isSingerMode ? 'clamp(1rem, 3.4vmin, 2.1rem)' : 'clamp(0.82rem, 2.4vmin, 1.35rem)'} * ${fontScale} * var(--return-content-scale, 1))` }}>
                         * {item.text}
                       </div>
                     ) : item.type === 'blank' ? (
@@ -477,7 +685,7 @@ const StageDisplayMusicos = ({ eventoIdOverride, defaultViewMode = 'musico', sto
                               <span key={idxS} className="inline-flex flex-col items-start justify-end">
                                 {shouldShowChords && (
                                   <span
-                                    className={`${fitCurrentSection ? (isMobileLandscape ? 'mb-0' : 'mb-0.5') : 'mb-1'} flex min-h-[1.05em] items-end font-black leading-none ${isActive ? 'text-yellow-300' : 'text-zinc-500'}`}
+                                    className={`${isMobileLandscape ? 'mb-0.5' : 'mb-1'} flex min-h-[1.05em] items-end font-black leading-none ${isActive ? 'text-yellow-300' : 'text-zinc-500'}`}
                                     style={{ fontSize: scaledChordSize }}
                                   >
                                     {silaba.acorde ? traducirAcorde(transponerNota(silaba.acorde, offset), formato, notacion) : ''}
@@ -512,14 +720,22 @@ const StageDisplayMusicos = ({ eventoIdOverride, defaultViewMode = 'musico', sto
         )}
       </main>
 
+
       <footer className={`relative z-10 shrink-0 border-t border-zinc-800 bg-zinc-950/95 px-2 shadow-[0_-10px_30px_rgba(0,0,0,0.45)] sm:px-5 lg:px-8 ${isMobileLandscape ? 'py-px' : 'py-2'}`}>
         <div className={`mx-auto flex w-full max-w-7xl gap-2 md:flex-row md:items-center md:justify-between ${isMobileLandscape ? 'gap-1.5 flex-row items-center' : 'flex-col'}`}>
           <div className={`flex min-w-0 items-center rounded-xl border border-zinc-800 bg-zinc-900/80 px-3 md:flex-1 ${isMobileLandscape ? 'gap-1.5 rounded-lg px-2 py-px' : 'gap-3 py-2'}`}>
             <div className={`flex shrink-0 items-center justify-center rounded-full border border-zinc-700 bg-zinc-800 ${isMobileLandscape ? 'h-5 w-5' : 'h-9 w-9'}`}>
               <ChevronRight className={`${isMobileLandscape ? 'h-3 w-3' : 'h-5 w-5'} text-emerald-300`} />
             </div>
-            <div className="min-w-0">
-              <p className={`${isMobileLandscape ? 'text-[7px] leading-none tracking-[0.08em]' : 'text-[9px] tracking-widest'} font-black uppercase text-zinc-500`}>Preparar</p>
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center justify-between gap-2">
+                <p className={`${isMobileLandscape ? 'text-[7px] leading-none tracking-[0.08em]' : 'text-[9px] tracking-widest'} font-black uppercase text-zinc-500`}>Preparar</p>
+                {shouldShowChords && nextSectionChordsInfo.hasChords && nextSectionChordsInfo.firstChord && (
+                  <span className="text-[10px] sm:text-xs font-mono font-black text-yellow-300 bg-yellow-400/10 border border-yellow-400/20 px-2 py-0.5 rounded-md">
+                    Entra en: <span className="text-white font-black">{nextSectionChordsInfo.firstChord}</span> {nextSectionChordsInfo.chordSequence ? `[${nextSectionChordsInfo.chordSequence}]` : ''}
+                  </span>
+                )}
+              </div>
               <p className={`truncate font-black text-zinc-200 ${isMobileLandscape ? 'mt-0.5 text-xs leading-none' : 'text-sm sm:text-xl'}`}>{prepareText}</p>
             </div>
           </div>

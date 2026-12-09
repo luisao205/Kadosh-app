@@ -6,7 +6,7 @@ import { Users, UserPlus, Shield, Music, Trash2, Edit, AlertCircle, Key, Monitor
 import { ACCOUNT_STATUSES, ACCOUNT_STATUS_OPTIONS, SUSPENSION_TYPES, SUSPENSION_TYPE_OPTIONS, getAccountStatusLabel, normalizeAccountStatus } from '../../utils/accountStatus';
 import { useFeedback } from '../ui/FeedbackProvider';
 import PermissionManagementPanel from './PermissionManagementPanel';
-import { overrideCount } from '../../utils/permissions';
+import { overrideCount, getMemberDisplayName, getMemberEmail } from '../../utils/permissions';
 
 const INSTRUMENTOS_DISPONIBLES = [
   "Voz Principal", "Coros", "Bateria", "Piano",
@@ -33,7 +33,7 @@ const normalizeSearchText = (value = '') => String(value)
   .replace(/\s+/g, ' ')
   .trim();
 
-const UserManagement = ({ user }) => {
+const UserManagement = ({ user, initialUsuarios = null }) => {
   const { notify } = useFeedback();
   const [nombre, setNombre] = useState('');
   const [email, setEmail] = useState('');
@@ -53,18 +53,54 @@ const UserManagement = ({ user }) => {
   const [suspensiónEndDate, setSuspensionEndDate] = useState('');
   const [notifyAccountStatus, setNotifyAccountStatus] = useState(true);
   
-  const [usuarios, setUsuarios] = useState([]);
+  const [usuarios, setUsuarios] = useState(() => Array.isArray(initialUsuarios) ? initialUsuarios : []);
   const [userSearchTerm, setUserSearchTerm] = useState('');
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(() => !Array.isArray(initialUsuarios) || initialUsuarios.length === 0);
   const [isSaving, setIsSaving] = useState(false);
-  const [permissionUser, setPermissionUser] = useState(null);
+  const [selectedUserIds, setSelectedUserIds] = useState([]);
+  const [permissionModalOpen, setPermissionModalOpen] = useState(false);
+  const [permissionTargetUser, setPermissionTargetUser] = useState(null);
+  const [permissionInitialTab, setPermissionInitialTab] = useState('members');
+  const [permissionInitialSelectedIds, setPermissionInitialSelectedIds] = useState([]);
   const isOwner = isOwnerRole(user?.rol || user?.role);
   const showToast = (message, type = 'error') => notify(message, { type });
+
+  const editingUserObj = useMemo(() => usuarios.find(u => u.id === editingUserId), [usuarios, editingUserId]);
+  const isEditingOwner = Boolean(editingUserId && (isOwnerRole(editingUserObj?.rol) || (editingUserObj?.id === user?.uid && isOwnerRole(user?.rol))));
+
+  const toggleSelectUser = (id) => {
+    setSelectedUserIds(prev => prev.includes(id) ? prev.filter(item => item !== id) : [...prev, id]);
+  };
+
+  const clearSelection = () => setSelectedUserIds([]);
+
+  const handleOpenIndividualPermissions = (targetUser) => {
+    setPermissionTargetUser(targetUser);
+    setPermissionInitialTab('members');
+    setPermissionInitialSelectedIds([]);
+    setPermissionModalOpen(true);
+  };
+
+  const handleOpenBulkFromSelection = () => {
+    setPermissionTargetUser(null);
+    setPermissionInitialTab('bulk');
+    setPermissionInitialSelectedIds(selectedUserIds);
+    setPermissionModalOpen(true);
+  };
+
+  const handleClosePermissionModal = () => {
+    setPermissionModalOpen(false);
+    setPermissionTargetUser(null);
+    setPermissionInitialSelectedIds([]);
+  };
 
   useEffect(() => {
     const unsubscribe = onSnapshot(collection(db, 'usuarios'), (snapshot) => {
       const lista = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
       setUsuarios(lista);
+      setLoading(false);
+    }, (err) => {
+      console.warn('onSnapshot usuarios warning:', err);
       setLoading(false);
     });
     return () => unsubscribe();
@@ -77,6 +113,9 @@ const UserManagement = ({ user }) => {
     return usuarios.filter(integrante => {
       const searchableFields = [
         integrante.nombre,
+        integrante.displayName,
+        integrante.name,
+        getMemberDisplayName(integrante),
         integrante.email,
         integrante.rol,
         getAccountStatusLabel(integrante.accountStatus),
@@ -392,13 +431,24 @@ const UserManagement = ({ user }) => {
             
             {!isActivating && <div>
               <label className="block text-xs font-bold text-zinc-500 dark:text-zinc-400 mb-1">Rol en Kadosh</label>
-              <select value={rol} onChange={(e) => setRol(e.target.value)} className="kp-input w-full p-2.5 rounded-xl text-sm">
+              <select
+                value={rol}
+                onChange={(e) => setRol(e.target.value)}
+                disabled={isEditingOwner}
+                className={`kp-input w-full p-2.5 rounded-xl text-sm ${isEditingOwner ? 'opacity-60 cursor-not-allowed bg-zinc-900/50' : ''}`}
+              >
                 <option value="musico" className="bg-white dark:bg-zinc-900">Musico (Solo ve canciones en Modo Vivo)</option>
                 <option value="multimedia" className="bg-white dark:bg-zinc-900">Multimedia (Controlador de Proyector)</option>
                 <option value="pastor" className="bg-white dark:bg-zinc-900">Pastor (Predicas y Modo Predicador)</option>
                 <option value="admin" className="bg-white dark:bg-zinc-900">Administrador (Puede editar Repertorio)</option>
-                <option value="dueño" className="bg-white dark:bg-zinc-900">Admin Principal (Oculto)</option>
+                <option value="dueño" className="bg-white dark:bg-zinc-900">Admin Principal (Dueño)</option>
               </select>
+              {isEditingOwner && (
+                <div className="mt-2 flex items-center gap-2 p-2.5 rounded-xl border border-amber-500/30 bg-amber-500/10 text-amber-200 text-xs font-bold">
+                  <span className="text-base">👑</span>
+                  <span>El rol del dueño es inmutable por seguridad de la iglesia.</span>
+                </div>
+              )}
             </div>}
             {editingUserId && !isActivating && (
               <div className="rounded-2xl border border-white/10 bg-zinc-950/50 p-4 space-y-3">
@@ -520,69 +570,198 @@ const UserManagement = ({ user }) => {
             <div className="text-zinc-500 text-center py-8 animate-pulse">Cargando equipo...</div>
           ) : (
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              {filteredUsuarios.map(user => (
-                <div key={user.id} className="kp-panel flex items-center gap-4 p-4 rounded-2xl relative overflow-hidden">
-                  {user.fotoPerfil ? (
-                    <img src={user.fotoPerfil} alt={user.nombre} className="w-12 h-12 rounded-xl object-cover shadow-sm border border-zinc-200 dark:border-zinc-700 shrink-0" />
-                  ) : (
-                    <div className={`p-3 rounded-xl shrink-0 ${isAdminLikeRole(user.rol) ? 'bg-amber-100 dark:bg-amber-500/20 text-amber-600 dark:text-amber-400' : user.rol === 'multimedia' ? 'bg-violet-100 dark:bg-violet-500/20 text-violet-600 dark:text-violet-400' : 'bg-blue-100 dark:bg-blue-500/20 text-blue-600 dark:text-blue-400'}`}>
-                      {isAdminLikeRole(user.rol) ? <Shield size={20} /> : user.rol === 'multimedia' ? <MonitorPlay size={20} /> : <Music size={20} />}
-                    </div>
-                  )}
-                  
-                  <div className="absolute top-3 right-3 flex gap-2">
-                    <button type="button" onClick={() => setPermissionUser(user)} className="p-1.5 text-zinc-400 hover:text-emerald-400 hover:bg-emerald-500/10 rounded-lg transition-colors" title="Permisos del integrante">
-                      <SlidersHorizontal size={16} />
-                    </button>
-                    <button onClick={() => handleEditClick(user)} className="p-1.5 text-zinc-400 hover:text-indigo-600 hover:bg-indigo-50 dark:hover:bg-indigo-500/10 rounded-lg transition-colors" title="Editar integrante">
-                      <Edit size={16} />
-                    </button>
-                    <button onClick={() => setUserToDelete(user)} className="p-1.5 text-zinc-400 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-500/10 rounded-lg transition-colors" title="Eliminar integrante">
-                      <Trash2 size={16} />
-                    </button>
-                  </div>
+              {filteredUsuarios.map(integrante => {
+                const isThisUserOwner = isOwnerRole(integrante.rol);
+                const isSelected = selectedUserIds.includes(integrante.id);
+                const memberName = getMemberDisplayName(integrante);
+                const memberEmail = getMemberEmail(integrante);
 
-                  <div>
-                    <p className="font-bold text-zinc-900 dark:text-zinc-100 leading-none mb-1">{user.nombre}</p>
-                    {user.sinAcceso ? (
-                      <p className="text-xs font-medium text-red-500 mb-1 flex items-center gap-1"><AlertCircle size={12}/> Sin acceso web</p>
-                    ) : (
-                      <p className="text-xs font-medium text-zinc-500 dark:text-zinc-400 mb-1">{user.email}</p>
-                    )}
-                    <span className={`text-[10px] font-bold uppercase tracking-wide px-2 py-0.5 rounded-md ${isAdminLikeRole(user.rol) ? 'bg-amber-200/50 dark:bg-amber-500/20 text-amber-700 dark:text-amber-400' : user.rol === 'multimedia' ? 'bg-violet-200/50 dark:bg-violet-500/20 text-violet-700 dark:text-violet-400' : 'bg-blue-200/50 dark:bg-blue-500/20 text-blue-700 dark:text-blue-400'}`}>
-                      {isOwnerRole(user.rol) ? 'admin' : user.rol}
-                    </span>
-                    <span className={`ml-1 text-[10px] font-bold uppercase tracking-wide px-2 py-0.5 rounded-md ${
-                      normalizeAccountStatus(user.accountStatus) === ACCOUNT_STATUSES.SUSPENDED
-                        ? 'bg-amber-200/50 dark:bg-amber-500/20 text-amber-700 dark:text-amber-300'
-                        : normalizeAccountStatus(user.accountStatus) === ACCOUNT_STATUSES.DISABLED
-                          ? 'bg-red-200/50 dark:bg-red-500/20 text-red-700 dark:text-red-300'
-                          : 'bg-emerald-200/50 dark:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300'
-                    }`}>
-                      {getAccountStatusLabel(user.accountStatus)}
-                    </span>
-                    {overrideCount(user) > 0 && <p className="mt-2 text-[10px] font-black uppercase tracking-wide text-emerald-300">+{overrideCount(user)} permisos personalizados</p>}
-                  </div>
-                  
-                  {user.instrumentos && user.instrumentos.length > 0 && (
-                    <div className="w-full mt-2 pt-2 border-t border-zinc-200/60 dark:border-zinc-700/60 flex flex-wrap gap-1">
-                      {user.instrumentos.map(inst => (
-                        <span key={inst} className="text-[9px] bg-zinc-200 dark:bg-zinc-700 text-zinc-600 dark:text-zinc-300 px-1.5 py-0.5 rounded-md uppercase font-bold tracking-wider">{inst}</span>
-                      ))}
+                return (
+                  <div
+                    key={integrante.id}
+                    className={`kp-panel flex flex-col justify-between p-4 rounded-2xl relative overflow-hidden transition-all ${
+                      isSelected ? 'ring-2 ring-indigo-500 border-indigo-500/50 bg-indigo-500/10' : ''
+                    }`}
+                  >
+                    {/* Fila superior: Checkbox + Avatar + Información principal */}
+                    <div className="flex items-start gap-3.5 min-w-0">
+                      {/* Checkbox de selección múltiple (Solo para no-dueños) */}
+                      {isThisUserOwner ? (
+                        <div className="min-w-[44px] min-h-[44px] flex items-center justify-center -ml-2 -mt-2 text-amber-300 shrink-0 select-none" title="👑 Dueño Principal (Inmutable)">
+                          <span className="text-xl select-none" role="img" aria-label="Dueño">👑</span>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={(e) => { e.stopPropagation(); toggleSelectUser(integrante.id); }}
+                          aria-label={`Seleccionar a ${memberName}`}
+                          title={`Seleccionar a ${memberName} para administración de permisos`}
+                          className="min-w-[44px] min-h-[44px] flex items-center justify-center -ml-2 -mt-2 text-zinc-400 hover:text-white transition-colors cursor-pointer shrink-0"
+                        >
+                          <div className={`w-5 h-5 rounded-md border flex items-center justify-center transition-colors ${
+                            isSelected
+                              ? 'bg-indigo-600 border-indigo-500 text-white shadow-sm shadow-indigo-500/50'
+                              : 'border-zinc-600 bg-zinc-900/80 hover:border-zinc-400'
+                          }`}>
+                            {isSelected && (
+                              <svg className="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round">
+                                <polyline points="20 6 9 17 4 12" />
+                              </svg>
+                            )}
+                          </div>
+                        </button>
+                      )}
+
+                      {/* Avatar o Ícono de Rol */}
+                      {integrante.fotoPerfil ? (
+                        <img src={integrante.fotoPerfil} alt={memberName} className="w-12 h-12 rounded-xl object-cover shadow-sm border border-zinc-200 dark:border-zinc-700 shrink-0" />
+                      ) : (
+                        <div className={`p-3 rounded-xl shrink-0 ${isThisUserOwner ? 'bg-amber-500/20 text-amber-400 border border-amber-500/30' : isAdminLikeRole(integrante.rol) ? 'bg-amber-100 dark:bg-amber-500/20 text-amber-600 dark:text-amber-400' : integrante.rol === 'multimedia' ? 'bg-violet-100 dark:bg-violet-500/20 text-violet-600 dark:text-violet-400' : 'bg-blue-100 dark:bg-blue-500/20 text-blue-600 dark:text-blue-400'}`}>
+                          {isThisUserOwner ? <Shield size={20} className="text-amber-400" /> : isAdminLikeRole(integrante.rol) ? <Shield size={20} /> : integrante.rol === 'multimedia' ? <MonitorPlay size={20} /> : <Music size={20} />}
+                        </div>
+                      )}
+
+                      {/* Contenedor de Textos e Identidad (min-w-0 evita overflow y flex-1 toma el ancho disponible) */}
+                      <div className="min-w-0 flex-1 pr-24">
+                        <p className="font-bold text-white text-sm sm:text-base leading-snug mb-0.5 truncate" title={memberName}>
+                          {memberName}
+                        </p>
+                        {integrante.sinAcceso ? (
+                          <p className="text-xs font-medium text-red-400 mb-1 flex items-center gap-1">
+                            <AlertCircle size={12}/> Sin acceso web
+                          </p>
+                        ) : (
+                          <p className="text-xs font-medium text-zinc-400 mb-1 truncate" title={memberEmail}>
+                            {memberEmail || 'Sin correo registrado'}
+                          </p>
+                        )}
+                        
+                        <div className="flex flex-wrap items-center gap-1.5 mt-1.5">
+                          {isThisUserOwner ? (
+                            <span className="text-[10px] font-black uppercase tracking-wide px-2 py-0.5 rounded-md border border-amber-500/30 bg-amber-500/20 text-amber-300">
+                              👑 Dueño
+                            </span>
+                          ) : (
+                            <span className={`text-[10px] font-bold uppercase tracking-wide px-2 py-0.5 rounded-md ${isAdminLikeRole(integrante.rol) ? 'bg-amber-200/50 dark:bg-amber-500/20 text-amber-700 dark:text-amber-400' : integrante.rol === 'multimedia' ? 'bg-violet-200/50 dark:bg-violet-500/20 text-violet-700 dark:text-violet-400' : 'bg-blue-200/50 dark:bg-blue-500/20 text-blue-700 dark:text-blue-400'}`}>
+                              {integrante.rol}
+                            </span>
+                          )}
+                          <span className={`text-[10px] font-bold uppercase tracking-wide px-2 py-0.5 rounded-md ${
+                            normalizeAccountStatus(integrante.accountStatus) === ACCOUNT_STATUSES.SUSPENDED
+                              ? 'bg-amber-200/50 dark:bg-amber-500/20 text-amber-700 dark:text-amber-300'
+                              : normalizeAccountStatus(integrante.accountStatus) === ACCOUNT_STATUSES.DISABLED
+                                ? 'bg-red-200/50 dark:bg-red-500/20 text-red-700 dark:text-red-300'
+                                : 'bg-emerald-200/50 dark:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300'
+                          }`}>
+                            {getAccountStatusLabel(integrante.accountStatus)}
+                          </span>
+                        </div>
+                        {!isThisUserOwner && overrideCount(integrante) > 0 && (
+                          <p className="mt-2 text-[10px] font-black uppercase tracking-wide text-emerald-400 flex items-center gap-1">
+                            <span>✨</span> +{overrideCount(integrante)} permisos personalizados
+                          </p>
+                        )}
+                      </div>
                     </div>
-                  )}
-                </div>
-              ))}
+
+                    {/* Botones de acción en la esquina superior derecha */}
+                    <div className="absolute top-3 right-3 flex items-center gap-1.5 z-10">
+                      <button
+                        type="button"
+                        onClick={() => handleOpenIndividualPermissions(integrante)}
+                        className="p-1.5 text-zinc-400 hover:text-emerald-400 hover:bg-emerald-500/10 rounded-lg transition-colors cursor-pointer"
+                        title="Permisos del integrante"
+                      >
+                        <SlidersHorizontal size={16} />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleEditClick(integrante)}
+                        className="p-1.5 text-zinc-400 hover:text-indigo-400 hover:bg-indigo-500/10 rounded-lg transition-colors cursor-pointer"
+                        title="Editar integrante"
+                      >
+                        <Edit size={16} />
+                      </button>
+                      {!isThisUserOwner && (
+                        <button
+                          type="button"
+                          onClick={() => setUserToDelete(integrante)}
+                          className="p-1.5 text-zinc-400 hover:text-red-400 hover:bg-red-500/10 rounded-lg transition-colors cursor-pointer"
+                          title="Eliminar integrante"
+                        >
+                          <Trash2 size={16} />
+                        </button>
+                      )}
+                    </div>
+                    
+                    {/* Fila inferior: Instrumentos / Funciones (en su propia fila de ancho completo al fondo) */}
+                    {integrante.instrumentos && integrante.instrumentos.length > 0 && (
+                      <div className="w-full mt-3 pt-2.5 border-t border-zinc-200/60 dark:border-white/10 flex flex-wrap gap-1">
+                        {integrante.instrumentos.map(inst => (
+                          <span key={inst} className="text-[9px] bg-zinc-200 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-300 px-1.5 py-0.5 rounded-md uppercase font-bold tracking-wider">{inst}</span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
               {usuarios.length === 0 && <p className="kp-empty-state text-sm py-8 px-4 rounded-2xl col-span-2 text-center">No hay usuarios registrados.</p>}
               {usuarios.length > 0 && filteredUsuarios.length === 0 && <p className="kp-empty-state text-sm py-8 px-4 rounded-2xl col-span-2 text-center">No encontramos integrantes con esa busqueda.</p>}
             </div>
           )}
         </div>
       </div>
-      {permissionUser && (
-        <div className="fixed inset-0 z-[80] flex items-start justify-center bg-black/70 px-3 pb-[max(env(safe-area-inset-bottom),0.75rem)] pt-[max(env(safe-area-inset-top),0.75rem)] backdrop-blur-md sm:items-center" onClick={() => setPermissionUser(null)}>
-          <div className="max-h-[calc(100dvh-max(env(safe-area-inset-top),0.75rem)-max(env(safe-area-inset-bottom),0.75rem))] w-full max-w-6xl overflow-y-auto overscroll-contain rounded-[2rem] border border-white/10 bg-zinc-950 p-3 shadow-2xl sm:p-5" onClick={(event) => event.stopPropagation()}>
-            <PermissionManagementPanel key={permissionUser.id} currentUser={user} usuarios={usuarios} configuredDefaults={user?.permissionRoleDefaults} selectedUser={permissionUser} onClose={() => setPermissionUser(null)} />
+      {/* Barra flotante / sticky de acciones para selección múltiple */}
+      {selectedUserIds.length > 0 && (
+        <div className="fixed bottom-6 left-1/2 -translate-x-1/2 z-40 flex items-center justify-between gap-3 px-5 py-3.5 rounded-2xl border border-indigo-400/30 bg-zinc-950/95 shadow-2xl backdrop-blur-xl max-w-xl w-[calc(100%-2rem)] animate-in slide-in-from-bottom-5 duration-200">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-xl bg-indigo-500/20 text-indigo-400 font-black text-xs border border-indigo-500/30">
+              {selectedUserIds.length}
+            </span>
+            <span className="text-xs sm:text-sm font-bold text-white truncate">
+              {selectedUserIds.length === 1 ? '1 integrante seleccionado' : `${selectedUserIds.length} integrantes seleccionados`}
+            </span>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={clearSelection}
+              className="kp-button-secondary text-xs px-3 py-2 rounded-xl font-bold text-zinc-400 hover:text-white transition-colors"
+            >
+              Limpiar
+            </button>
+            <button
+              type="button"
+              onClick={handleOpenBulkFromSelection}
+              className="kp-button-primary text-xs px-4 py-2 rounded-xl font-black flex items-center gap-1.5 shadow-lg shadow-indigo-500/25 active:scale-95 transition-transform"
+            >
+              <SlidersHorizontal size={14} />
+              <span>Administrar Permisos ({selectedUserIds.length})</span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Modal de Gestión de Permisos (Individual o Selección Múltiple) */}
+      {permissionModalOpen && (
+        <div
+          className="fixed inset-0 z-[80] flex items-start justify-center bg-black/75 px-3 pb-[max(env(safe-area-inset-bottom),0.75rem)] pt-[max(env(safe-area-inset-top),0.75rem)] backdrop-blur-md sm:items-center animate-in fade-in duration-200"
+          onClick={handleClosePermissionModal}
+        >
+          <div
+            className="max-h-[calc(100dvh-max(env(safe-area-inset-top),0.75rem)-max(env(safe-area-inset-bottom),0.75rem))] w-full max-w-6xl overflow-y-auto overscroll-contain rounded-[2rem] border border-white/10 bg-zinc-950 p-3 shadow-2xl sm:p-5"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <PermissionManagementPanel
+              key={permissionTargetUser ? permissionTargetUser.id : `bulk-${permissionInitialSelectedIds.join('-')}`}
+              currentUser={user}
+              usuarios={usuarios}
+              configuredDefaults={user?.permissionRoleDefaults}
+              selectedUser={permissionTargetUser}
+              initialTab={permissionInitialTab}
+              initialSelectedIds={permissionInitialSelectedIds}
+              onClose={handleClosePermissionModal}
+            />
           </div>
         </div>
       )}
@@ -599,7 +778,7 @@ const UserManagement = ({ user }) => {
             </div>
           </div>
         </div>
-      )}
+      )}
     </div>
   );
 };

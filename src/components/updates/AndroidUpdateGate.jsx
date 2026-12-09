@@ -19,7 +19,20 @@ const AndroidUpdateGate = ({ children }) => {
   const [dismissedVersion, setDismissedVersion] = useState('');
   const [installing, setInstalling] = useState(false);
   const [installMessage, setInstallMessage] = useState('');
+  const [pathname, setPathname] = useState(() => (typeof window !== 'undefined' ? window.location.pathname : '/'));
   const isAndroid = Capacitor.getPlatform() === 'android';
+
+  useEffect(() => {
+    const updatePath = () => {
+      if (typeof window !== 'undefined') setPathname(window.location.pathname);
+    };
+    window.addEventListener('popstate', updatePath);
+    const interval = setInterval(updatePath, 500);
+    return () => {
+      window.removeEventListener('popstate', updatePath);
+      clearInterval(interval);
+    };
+  }, []);
 
   useEffect(() => {
     if (!isAndroid) return undefined;
@@ -177,7 +190,8 @@ const AndroidUpdateGate = ({ children }) => {
     );
   }
 
-  const showOptional = decision.available && dismissedVersion !== decision.config.latestVersion;
+  const isHome = pathname === '/' || pathname === '';
+  const showOptional = isHome && decision.available && dismissedVersion !== decision.config.latestVersion;
 
   return (
     <>

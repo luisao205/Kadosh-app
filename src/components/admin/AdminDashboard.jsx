@@ -15,7 +15,7 @@ const isOperationalEvent = (event = {}) => !event.completado && event.estado !==
 
 const AdminDashboard = ({ user }) => {
   const navigate = useNavigate();
-  const { confirm: askConfirm } = useFeedback();
+  const { confirm: askConfirm, notify } = useFeedback();
 
   const esMusico = user?.rol === 'musico';
   const esDueno = normalizeRole(user?.rol || user?.role) === 'dueno';
@@ -26,6 +26,7 @@ const AdminDashboard = ({ user }) => {
   const [invitaciones, setInvitaciones] = useState([]);
   const [cumpleanos, setCumpleanos] = useState([]);
   const [isCleaning, setIsCleaning] = useState(false);
+  const [submittingRSVPEventId, setSubmittingRSVPEventId] = useState(null);
   const [cleanResult, setCleanResult] = useState(null);
   const [showEventDetails, setShowEventDetails] = useState(false);
   const [expandedDashboardEvents, setExpandedDashboardEvents] = useState({});
@@ -38,16 +39,25 @@ const AdminDashboard = ({ user }) => {
   const formatoAcordes = user?.preferencias?.formatoAcordes || 'american';
 
   useEffect(() => {
-    // Formato YYYY-MM-DD en hora local para no perder eventos programados para hoy más temprano
-    const tzoffset = (new Date()).getTimezoneOffset() * 60000;
-    const hoy = (new Date(Date.now() - tzoffset)).toISOString().slice(0, 10);
+    // Formato YYYY-MM-DD determinado por la fecha local del dispositivo
+    const getLocalDateStr = (offsetDays = 0) => {
+      const d = new Date();
+      if (offsetDays !== 0) d.setDate(d.getDate() + offsetDays);
+      const y = d.getFullYear();
+      const m = String(d.getMonth() + 1).padStart(2, '0');
+      const day = String(d.getDate()).padStart(2, '0');
+      return `${y}-${m}-${day}`;
+    };
+    const hoyLocal = getLocalDateStr(0);
+    // Margen de seguridad: incluir desde ayer para proteger contra desfases de zona horaria o eventos en curso
+    const fechaFiltro = getLocalDateStr(-1);
 
-    // 2. Obtener el Próximo Evento (Fecha >= Hoy)
+    // 2. Obtener el Próximo Evento (Fecha >= fechaFiltro)
     const qEventos = query(
       collection(db, 'eventos'),
-      where('fecha', '>=', hoy),
+      where('fecha', '>=', fechaFiltro),
       orderBy('fecha', 'asc'),
-      limit(10) // Aumentamos el límite para poder buscar el próximo NO completado
+      limit(15)
     );
 
     const unsubEventos = onSnapshot(qEventos, async (snap) => {
@@ -84,7 +94,7 @@ const AdminDashboard = ({ user }) => {
     // 3. Buscar Invitaciones Pendientes (RSVP)
     let unsubInv = () => {};
     if (user?.uid) {
-      const qInvitaciones = query(collection(db, 'eventos'), where('fecha', '>=', hoy));
+      const qInvitaciones = query(collection(db, 'eventos'), where('fecha', '>=', fechaFiltro));
       unsubInv = onSnapshot(qInvitaciones, (snap) => {
         const invs = [];
         snap.docs.forEach(doc => {
@@ -190,42 +200,69 @@ const AdminDashboard = ({ user }) => {
   }, [outputMenu, isMobileOutputMenu]);
 
   const responderRSVP = async (eventoId, respuesta) => {
-    try { 
-      await updateDoc(doc(db, 'eventos', eventoId), { [`estadoAsistencia.${user.uid}`]: respuesta }); 
+    if (submittingRSVPEventId) return;
+    setSubmittingRSVPEventId(eventoId);
+    let guardadoExitoso = false;
 
-      let sugerenciaMsg = '';
-      if (respuesta === 'rechazado') {
-        const inv = invitaciones.find(i => i.id === eventoId);
-        if (inv && inv.equipo) {
-          const miItem = inv.equipo.find(item => (typeof item === 'string' ? item === user.uid : item.id === user.uid));
-          const miRol = typeof miItem === 'string' ? (user.instrumentos && user.instrumentos[0]) : miItem?.rol;
+    try {
+      await updateDoc(doc(db, 'eventos', eventoId), { [`estadoAsistencia.${user.uid}`]: respuesta });
+      setInvitaciones(prev => prev.filter(i => i.id !== eventoId));
+      guardadoExitoso = true;
+      if (typeof notify === 'function') {
+        notify(
+          respuesta === 'confirmado' ? '¡Asistencia confirmada!' : 'Has indicado que no podrás asistir.',
+          { type: 'success' }
+        );
+      }
+    } catch (error) {
+      console.error('Error al responder convocatoria en panel:', error);
+      if (typeof notify === 'function') {
+        notify('No se pudo guardar tu respuesta. Comprueba tu conexión e intenta de nuevo.', { type: 'error' });
+      }
+      setSubmittingRSVPEventId(null);
+      return;
+    }
 
-          if (miRol) {
-            const usuariosSnap = await getDocs(collection(db, 'usuarios'));
-            const disponibles = [];
-            usuariosSnap.forEach(usuarioDoc => {
-              const u = usuarioDoc.data();
-              if (usuarioDoc.id !== user.uid && !u.sinAcceso && u.instrumentos?.includes(miRol)) {
-                const yaConvocado = inv.equipo.some(eq => (typeof eq === 'string' ? eq === usuarioDoc.id : eq.id === usuarioDoc.id));
-                if (!yaConvocado) disponibles.push(u.nombre.split(' ')[0]);
-              }
-            });
-            if (disponibles.length > 0) sugerenciaMsg = `\n💡 Tienes a ${disponibles.join(', ')} disponible(s) en ${miRol}.`;
-            else sugerenciaMsg = `\nNo hay otros músicos registrados en ${miRol}.`;
+    if (guardadoExitoso) {
+      try {
+        let sugerenciaMsg = '';
+        if (respuesta === 'rechazado') {
+          const inv = invitaciones.find(i => i.id === eventoId);
+          if (inv && inv.equipo) {
+            const miItem = inv.equipo.find(item => (typeof item === 'string' ? item === user.uid : item.id === user.uid));
+            const miRol = typeof miItem === 'string' ? (user.instrumentos && user.instrumentos[0]) : miItem?.rol;
+
+            if (miRol) {
+              const usuariosSnap = await getDocs(collection(db, 'usuarios'));
+              const disponibles = [];
+              usuariosSnap.forEach(usuarioDoc => {
+                const u = usuarioDoc.data();
+                if (usuarioDoc.id !== user.uid && !u.sinAcceso && u.instrumentos?.includes(miRol)) {
+                  const yaConvocado = inv.equipo.some(eq => (typeof eq === 'string' ? eq === usuarioDoc.id : eq.id === usuarioDoc.id));
+                  if (!yaConvocado) disponibles.push(u.nombre.split(' ')[0]);
+                }
+              });
+              if (disponibles.length > 0) sugerenciaMsg = `\n💡 Tienes a ${disponibles.join(', ')} disponible(s) en ${miRol}.`;
+              else sugerenciaMsg = `\nNo hay otros músicos registrados en ${miRol}.`;
+            }
           }
         }
-      }
 
-      // Notificar a los líderes
-      await addDoc(collection(db, 'notificaciones'), {
-        titulo: 'Respuesta de Convocatoria',
-        mensaje: `${user.nombre} ha ${respuesta === 'confirmado' ? 'confirmado ✅' : 'rechazado ❌'} su asistencia.${sugerenciaMsg}`,
-        destinatarios: ['admin', 'dueño'],
-        emisorId: user.uid,
-        url: `/setlist/${eventoId}`,
-        fechaCreacion: new Date().toISOString()
-      });
-    } catch (error) { console.error(error); }
+        // Notificar a los líderes
+        await addDoc(collection(db, 'notificaciones'), {
+          titulo: 'Respuesta de Convocatoria',
+          mensaje: `${user.nombre} ha ${respuesta === 'confirmado' ? 'confirmado ✅' : 'rechazado ❌'} su asistencia.${sugerenciaMsg}`,
+          destinatarios: ['admin', 'dueño'],
+          emisorId: user.uid,
+          url: `/setlist/${eventoId}`,
+          fechaCreacion: new Date().toISOString()
+        });
+      } catch (notifErr) {
+        console.warn('Error enviando notificación a líderes tras responder RSVP:', notifErr);
+      } finally {
+        setSubmittingRSVPEventId(null);
+      }
+    }
   };
 
   // Limpieza automatica de base de datos (solo dueño)
@@ -793,8 +830,24 @@ const AdminDashboard = ({ user }) => {
                 </div>
               </div>
               <div className="flex items-center gap-2 w-full sm:w-auto">
-                <button onClick={() => responderRSVP(inv.id, 'rechazado')} className="flex-1 sm:flex-none px-4 py-2 bg-white/20 hover:bg-white/30 rounded-xl font-bold text-sm flex items-center justify-center gap-2 transition-colors"><XCircle size={16}/> No podré</button>
-                <button onClick={() => responderRSVP(inv.id, 'confirmado')} className="flex-1 sm:flex-none px-4 py-2 bg-white text-orange-600 hover:bg-zinc-50 rounded-xl font-bold text-sm flex items-center justify-center gap-2 transition-colors shadow-sm"><CheckCircle2 size={16}/> Confirmar</button>
+                <button
+                  type="button"
+                  onClick={() => responderRSVP(inv.id, 'rechazado')}
+                  disabled={submittingRSVPEventId === inv.id}
+                  className="flex-1 sm:flex-none min-h-[44px] min-w-[100px] px-4 py-2.5 bg-white/20 hover:bg-white/30 rounded-xl font-bold text-sm flex items-center justify-center gap-2 transition-all active:scale-95 disabled:opacity-50 disabled:pointer-events-none"
+                >
+                  {submittingRSVPEventId === inv.id ? <Clock className="animate-spin" size={16} /> : <XCircle size={16} />}
+                  No podré
+                </button>
+                <button
+                  type="button"
+                  onClick={() => responderRSVP(inv.id, 'confirmado')}
+                  disabled={submittingRSVPEventId === inv.id}
+                  className="flex-1 sm:flex-none min-h-[44px] min-w-[100px] px-4 py-2.5 bg-white text-orange-600 hover:bg-zinc-50 rounded-xl font-bold text-sm flex items-center justify-center gap-2 transition-all active:scale-95 shadow-sm disabled:opacity-50 disabled:pointer-events-none"
+                >
+                  {submittingRSVPEventId === inv.id ? <Clock className="animate-spin" size={16} /> : <CheckCircle2 size={16} />}
+                  Confirmar
+                </button>
               </div>
             </div>
           ))}

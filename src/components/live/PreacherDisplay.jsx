@@ -561,8 +561,7 @@ const PreacherDisplay = ({ eventoIdOverride, user }) => {
     setIsProjectingDirect(true);
     try {
       const eventRef = doc(db, 'eventos', eventData.id);
-      const eventSnap = await getDoc(eventRef);
-      const previousProjectorState = eventSnap.exists() ? (eventSnap.data().projectorState || null) : null;
+      const previousProjectorState = eventData?.projectorState || null;
       const nextState = buildDirectPreachingProjectorState({
         ...payload,
         predicaId: preachingId,
@@ -723,8 +722,7 @@ const PreacherDisplay = ({ eventoIdOverride, user }) => {
     setIsProjectingDirect(true);
     try {
       const eventRef = doc(db, 'eventos', eventData.id);
-      const eventSnap = await getDoc(eventRef);
-      const current = eventSnap.exists() ? eventSnap.data().projectorState : null;
+      const current = eventData?.projectorState || null;
       if (!isPreachingStateFromAction(current, projectorState.actionId)) {
         notify('La pantalla cambio desde Multimedia.', { type: 'info' });
         return;

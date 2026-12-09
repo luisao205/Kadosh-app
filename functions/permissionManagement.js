@@ -3,7 +3,7 @@
 const PERMISSION_CATALOG = new Set([
   'dashboard.view', 'events.view', 'events.create', 'events.edit', 'events.delete',
   'setlists.view', 'setlists.addSong', 'setlists.removeSong', 'setlists.reorder', 'setlists.control', 'setlists.manage',
-  'songs.view', 'songs.create', 'songs.editLyrics', 'songs.editChords', 'songs.editMetadata', 'songs.manageMedia', 'songs.archive', 'songs.delete',
+  'songs.view', 'songs.create', 'songs.editLyrics', 'songs.editChords', 'songs.editStructure', 'songs.editMetadata', 'songs.manageMedia', 'songs.archive', 'songs.delete',
   'rehearsal.access', 'rehearsal.control', 'bible.view', 'bible.project', 'bible.quickProjection',
   'sermons.view', 'sermons.create', 'sermons.edit', 'sermons.createPoint', 'sermons.createBiblePassage', 'sermons.delete', 'sermons.project',
   'multimedia.libraryView', 'multimedia.upload', 'multimedia.edit', 'multimedia.delete', 'multimedia.centralAccess', 'multimedia.controlOutputs', 'multimedia.project',
